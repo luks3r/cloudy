@@ -55,9 +55,24 @@ impl RcloneRemote<'_> {
     }
 }
 
+/// Heuristic: rclone surfaces Drive's daily cap as a 403 rate-limit error
+/// mentioning upload limits.
+pub fn is_upload_limit(stderr: &str) -> bool {
+    let s = stderr.to_ascii_lowercase();
+    s.contains("upload limit") || s.contains("uploadlimitexceeded")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_drive_upload_limit() {
+        assert!(is_upload_limit(
+            "Fatal error: googleapi: Error 403: User rate limit exceeded, Upload limit reached"
+        ));
+        assert!(!is_upload_limit("connection reset by peer"));
+    }
 
     #[test]
     fn gdrive_args_stop_on_upload_limit() {

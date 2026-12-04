@@ -15,7 +15,7 @@ Autonomous personal data management across devices and remotes: backup, archive,
 
 ## Capabilities (eventual)
 - Backup: restic, encrypted, deduplicated, retention, verification, restore tests.
-- Archive: verified remote copy before local eviction; ≥2 copies.
+- Archive: encrypted by default; verified remote copy before local eviction.
 - Hydration: Linux FUSE (rclone mount); macOS File Provider (deferred, no-cost path TBD).
 - Classification: deterministic detectors (git, Steam, caches, deps) with evidence + confidence.
 - Organization: optional, `organize` (Python) integration.
@@ -23,11 +23,11 @@ Autonomous personal data management across devices and remotes: backup, archive,
 - Disaster recovery: rebuild from remotes + recovery kit.
 
 ## Phases
-1. Backup: restic over rclone to Google Drive, HM module, both machines. ← current
-2. Proton Drive profile.
-3. Archive put/get with verification.
-4. Linux hydration (read-only rclone mount).
-5. Organize integration, catalog, search.
+1. Archive: Downloads → encrypted Google Drive, dedup, trash after verify. ← current
+2. Backup: restic over rclone to Google Drive (scaffold exists).
+3. macOS TCC wrapper app (stable identity for Downloads/Documents access).
+4. Proton Drive profile.
+5. Linux hydration (read-only rclone mount); organize integration; catalog, search.
 6. macOS native hydration.
 
 ## Constraints

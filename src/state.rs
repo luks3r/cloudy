@@ -10,6 +10,8 @@ use std::{
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::remote::RcloneRemote;
+
 const MAX_RUNS: usize = 500;
 pub const DAY_SECS: u64 = 24 * 60 * 60;
 
@@ -26,8 +28,18 @@ pub enum Outcome {
     Failed,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Job {
+    #[default]
+    Backup,
+    Archive,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Run {
+    #[serde(default)]
+    pub job: Job,
     pub started: u64,
     pub finished: u64,
     /// rclone remote name.
@@ -36,6 +48,21 @@ pub struct Run {
     pub bytes_uploaded: u64,
     pub snapshot_id: Option<String>,
     pub message: Option<String>,
+}
+
+impl Run {
+    pub fn skipped(job: Job, remote: &str, at: u64, message: String) -> Self {
+        Self {
+            job,
+            started: at,
+            finished: at,
+            remote: remote.into(),
+            outcome: Outcome::Skipped,
+            bytes_uploaded: 0,
+            snapshot_id: None,
+            message: Some(message),
+        }
+    }
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -80,6 +107,14 @@ impl State {
             .map(|r| r.bytes_uploaded)
             .sum()
     }
+
+    /// `Some(reason)` when the provider's daily upload cap is spent (all jobs).
+    pub fn quota_spent(&self, remote: &RcloneRemote, now: u64) -> Option<String> {
+        let limit = remote.profile.limits().daily_upload_bytes?;
+        let used = self.uploaded_since(remote.name, now.saturating_sub(DAY_SECS));
+        (used >= limit)
+            .then(|| format!("daily upload quota spent: {used}/{limit} bytes in last 24h"))
+    }
 }
 
 pub fn now() -> u64 {
@@ -94,6 +129,7 @@ mod tests {
 
     fn run(remote: &str, finished: u64, bytes: u64) -> Run {
         Run {
+            job: Job::Backup,
             started: finished,
             finished,
             remote: remote.into(),

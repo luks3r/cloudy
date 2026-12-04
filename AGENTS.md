@@ -1,6 +1,6 @@
 # cloudy — agent guide
 
-Personal local-first backup/archive tool. Rust CLI + Nix Home Manager module. Linux (Arch) + macOS.
+Personal archive (free disk: Downloads → encrypted Drive) + backup tool. Rust CLI + Nix Home Manager module. Linux (Arch) + macOS.
 Pre-alpha, single user. Results over polish.
 
 ## Map
@@ -21,6 +21,7 @@ Pre-alpha, single user. Results over polish.
 - Provider quirks are data (`remote::Profile`), not new trait impls. See ADR-0001.
 - App stays Nix-agnostic: Nix generates config, app reads it. See ADR-0003.
 - Never delete user data or remote snapshots without explicit user request.
+- Archive invariant: local file goes to OS trash only after remote verify + manifest fsync (ADR-0006). Archive encryption stays on by default.
 
 ## Docs format
 - ADR: `docs/decisions/NNNN-slug.md`, ≤20 lines: Status, Context, Decision, Consequences, Revisit when. Add line to `index.md`.

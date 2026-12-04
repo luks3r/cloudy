@@ -1,0 +1,502 @@
+//! Archive: move settled top-level files from source dirs (e.g. ~/Downloads)
+//! into the store as `<Category>/<YYYY-MM>/<name>`.
+//! Invariant: a local file goes to the OS trash only after its remote copy
+//! verifies and its manifest entry is synced to disk (ADR-0006).
+//! `plan` never mutates; `run` executes a fresh plan.
+
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    io::{self, Read},
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+use crate::{
+    config::{ArchiveConfig, Config},
+    manifest::{self, Entry, Manifest},
+    paths,
+    remote::is_upload_limit,
+    state::{self, DAY_SECS, Job, Outcome, Run, State},
+    store::Store,
+};
+
+#[derive(Debug, Serialize)]
+pub struct Item {
+    pub src: PathBuf,
+    pub size: u64,
+    #[serde(flatten)]
+    pub action: Action,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum Action {
+    Archive {
+        dest: String,
+        sha256: String,
+    },
+    /// Content already archived (or planned) at `dest`; only trash locally.
+    Dedup {
+        dest: String,
+        sha256: String,
+    },
+    Skip {
+        reason: String,
+    },
+}
+
+pub fn plan(cfg: &ArchiveConfig, known: &Manifest, now: u64) -> Result<Vec<Item>> {
+    let min_age = u64::from(cfg.min_age_days) * DAY_SECS;
+    let mut items = Vec::new();
+    let mut planned_sha: HashMap<String, String> = HashMap::new();
+    let mut planned_dest: HashSet<String> = HashSet::new();
+
+    for dir in &cfg.sources {
+        let mut entries = fs::read_dir(dir)
+            .with_context(|| format!("read {}", dir.display()))?
+            .collect::<io::Result<Vec<_>>>()?;
+        entries.sort_by_key(|e| e.file_name());
+
+        for e in entries {
+            let src = e.path();
+            let skip = |size, reason: &str| Item {
+                src: src.clone(),
+                size,
+                action: Action::Skip {
+                    reason: reason.into(),
+                },
+            };
+            let Some(name) = e.file_name().to_str().map(String::from) else {
+                items.push(skip(0, "non-UTF-8 name"));
+                continue;
+            };
+            if name.starts_with('.') {
+                continue;
+            }
+            let meta = fs::symlink_metadata(&src)?;
+            let size = meta.len();
+            if meta.is_dir() {
+                items.push(skip(0, "directory (not supported yet)"));
+                continue;
+            }
+            if !meta.is_file() {
+                items.push(skip(0, "not a regular file"));
+                continue;
+            }
+            if cfg.partial_suffixes.iter().any(|s| name.ends_with(s)) {
+                items.push(skip(size, "download in progress"));
+                continue;
+            }
+            let born = meta.created().ok().map(secs);
+            let modified = secs(meta.modified()?);
+            let age = now.saturating_sub(born.map_or(modified, |b| b.max(modified)));
+            if age < min_age {
+                let why = format!("too new ({}d < {}d)", age / DAY_SECS, cfg.min_age_days);
+                items.push(skip(size, &why));
+                continue;
+            }
+
+            let sha256 = sha256_file(&src)?;
+            let existing = known
+                .dest_of(&sha256)
+                .map(String::from)
+                .or_else(|| planned_sha.get(&sha256).cloned());
+            let action = match existing {
+                Some(dest) => Action::Dedup { dest, sha256 },
+                None => {
+                    let base = format!(
+                        "{}/{}",
+                        category(&name),
+                        year_month(born.unwrap_or(modified))
+                    );
+                    let mut dest = format!("{base}/{name}");
+                    // Same path, different content: keep the name, add a hash dir.
+                    if planned_dest.contains(&dest) || known.sha_at(&dest).is_some() {
+                        dest = format!("{base}/{}/{name}", &sha256[..8]);
+                    }
+                    planned_sha.insert(sha256.clone(), dest.clone());
+                    planned_dest.insert(dest.clone());
+                    Action::Archive { dest, sha256 }
+                }
+            };
+            items.push(Item { src, size, action });
+        }
+    }
+    Ok(items)
+}
+
+/// Open the store and load all hosts' manifests. `create` initializes an empty archive.
+pub fn open(cfg: &Config, create: bool) -> Result<(Store, Manifest)> {
+    let a = cfg.archive()?;
+    let store = Store::open(a, &cfg.remote(&a.remote)?)?;
+    store.check_key(create)?;
+    let mut text = Manifest::read_local(&paths::state_dir())?;
+    text.push('\n');
+    text += &store.cat(manifest::REMOTE_DIR)?.unwrap_or_default();
+    Ok((store, Manifest::parse(&text)))
+}
+
+#[derive(Default)]
+struct Tally {
+    archived: u64,
+    deduped: u64,
+    failed: u64,
+    uploaded: u64,
+    freed: u64,
+    last_error: Option<String>,
+}
+
+impl Tally {
+    fn error(&mut self, src: &Path, e: impl std::fmt::Display) {
+        let msg = format!("{}: {e}", src.display());
+        eprintln!("error: {msg}");
+        self.last_error = Some(msg);
+    }
+}
+
+pub fn run(cfg: &Config) -> Result<Run> {
+    let a = cfg.archive()?;
+    let remote = cfg.remote(&a.remote)?;
+    let state_dir = paths::state_dir();
+    let mut st = State::load(&state_dir)?;
+    let started = state::now();
+
+    if let Some(msg) = st.quota_spent(&remote, started) {
+        let run = Run::skipped(Job::Archive, remote.name, started, msg);
+        st.push(run.clone());
+        st.save(&state_dir)?;
+        return Ok(run);
+    }
+
+    let (store, mut known) = open(cfg, true)?;
+    let items = plan(a, &known, started)?;
+    let host = host();
+    let mut t = Tally::default();
+    let mut quota_hit = false;
+    let mut have: HashSet<String> = known.entries.iter().map(|e| e.dest.clone()).collect();
+
+    let mut commit = |item: &Item, dest: &str, sha256: &str, dedup: bool, t: &mut Tally| {
+        let e = Entry {
+            archived_at: state::now(),
+            host: host.clone(),
+            source: item.src.clone(),
+            dest: dest.into(),
+            sha256: sha256.into(),
+            size: item.size,
+            dedup,
+        };
+        Manifest::append_local(&state_dir, &e)?;
+        known.insert(e);
+        match trash(&item.src) {
+            Ok(()) => t.freed += item.size,
+            // Stays local; next run sees it as a duplicate and retries.
+            Err(err) => t.error(&item.src, format!("trash: {err:#}")),
+        }
+        anyhow::Ok(())
+    };
+
+    // Originals first: a duplicate is trashed only once its content is safe remotely.
+    for item in &items {
+        let Action::Archive { dest, sha256 } = &item.action else {
+            continue;
+        };
+        if let Err(e) = store.upload(&item.src, dest) {
+            let msg = format!("{e:#}");
+            if is_upload_limit(&msg) {
+                quota_hit = true;
+                t.error(&item.src, msg);
+                break;
+            }
+            // Keep going: an identical copy from an interrupted run still verifies.
+            t.error(&item.src, msg);
+        }
+        match store.verify(&item.src, dest) {
+            Ok(true) => {
+                commit(item, dest, sha256, false, &mut t)?;
+                t.uploaded += item.size;
+                t.archived += 1;
+                have.insert(dest.clone());
+            }
+            Ok(false) => {
+                t.failed += 1;
+                t.error(&item.src, "remote copy does not match; kept local");
+            }
+            Err(e) => {
+                t.failed += 1;
+                t.error(&item.src, format!("verify: {e:#}"));
+            }
+        }
+    }
+    for item in &items {
+        let Action::Dedup { dest, sha256 } = &item.action else {
+            continue;
+        };
+        if have.contains(dest) {
+            commit(item, dest, sha256, true, &mut t)?;
+            t.deduped += 1;
+        }
+    }
+
+    let local = Manifest::read_local(&state_dir)?;
+    if !local.is_empty()
+        && let Err(e) = store.rcat(
+            &format!("{}/{host}.jsonl", manifest::REMOTE_DIR),
+            local.as_bytes(),
+        )
+    {
+        t.last_error = Some(format!("manifest sync: {e:#}"));
+    }
+
+    let outcome = match (quota_hit, t.failed, t.archived + t.deduped) {
+        (true, ..) => Outcome::QuotaExhausted,
+        (_, 0, _) if t.last_error.is_none() => Outcome::Success,
+        (_, _, 0) if t.failed > 0 => Outcome::Failed,
+        _ => Outcome::Partial,
+    };
+    let summary = format!(
+        "archived {}, deduped {}, failed {}, freed {} bytes",
+        t.archived, t.deduped, t.failed, t.freed
+    );
+    let run = Run {
+        job: Job::Archive,
+        started,
+        finished: state::now(),
+        remote: remote.name.into(),
+        outcome,
+        bytes_uploaded: t.uploaded,
+        snapshot_id: None,
+        message: Some(match t.last_error {
+            Some(e) => format!("{summary}; last error: {e}"),
+            None => summary,
+        }),
+    };
+    st.push(run.clone());
+    st.save(&state_dir)?;
+    Ok(run)
+}
+
+/// Entries whose source name or archive path contains `query` (case-insensitive).
+pub fn find<'a>(known: &'a Manifest, query: &str) -> Vec<&'a Entry> {
+    let q = query.to_lowercase();
+    known
+        .entries
+        .iter()
+        .filter(|e| {
+            e.dest.to_lowercase().contains(&q)
+                || e.source.to_string_lossy().to_lowercase().contains(&q)
+        })
+        .collect()
+}
+
+/// Download `dest` into `to_dir`, verifying content against the manifest.
+pub fn get(store: &Store, known: &Manifest, dest: &str, to_dir: &Path) -> Result<PathBuf> {
+    let Some(sha) = known.sha_at(dest) else {
+        bail!("`{dest}` not in manifest; use `cloudy archive find`");
+    };
+    let name = dest.rsplit('/').next().unwrap_or(dest);
+    let target = to_dir.join(name);
+    ensure!(!target.exists(), "{} already exists", target.display());
+    store.download(dest, &target)?;
+    ensure!(
+        sha256_file(&target)? == sha,
+        "downloaded {} does not match manifest hash",
+        target.display()
+    );
+    Ok(target)
+}
+
+fn trash(path: &Path) -> Result<()> {
+    #[allow(unused_mut)]
+    let mut ctx = trash::TrashContext::default();
+    // Finder method needs Automation permission; NSFileManager does not.
+    #[cfg(target_os = "macos")]
+    trash::macos::TrashContextExtMacos::set_delete_method(
+        &mut ctx,
+        trash::macos::DeleteMethod::NsFileManager,
+    );
+    ctx.delete(path).map_err(Into::into)
+}
+
+fn category(name: &str) -> &'static str {
+    const TABLE: &[(&str, &[&str])] = &[
+        (
+            "Images",
+            &[
+                "jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "bmp", "tif", "tiff", "svg",
+                "avif", "ico", "psd", "raw", "cr2", "nef", "dng",
+            ],
+        ),
+        (
+            "Videos",
+            &["mp4", "mkv", "mov", "avi", "webm", "m4v", "wmv", "flv"],
+        ),
+        (
+            "Audio",
+            &["mp3", "flac", "wav", "m4a", "aac", "ogg", "opus", "aiff"],
+        ),
+        (
+            "Documents",
+            &[
+                "pdf", "doc", "docx", "odt", "rtf", "txt", "md", "pages", "epub", "djvu", "xls",
+                "xlsx", "ods", "csv", "numbers", "ppt", "pptx", "odp", "key",
+            ],
+        ),
+        (
+            "Archives",
+            &[
+                "zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "zst", "lz4",
+            ],
+        ),
+        (
+            "Installers",
+            &[
+                "dmg", "pkg", "exe", "msi", "deb", "rpm", "appimage", "iso", "apk", "ipa",
+            ],
+        ),
+        (
+            "Code",
+            &[
+                "json", "yaml", "yml", "toml", "xml", "html", "css", "js", "ts", "py", "rs", "go",
+                "sh", "sql", "ipynb",
+            ],
+        ),
+        ("Fonts", &["ttf", "otf", "woff", "woff2"]),
+        ("Torrents", &["torrent"]),
+    ];
+    let ext = Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    ext.and_then(|ext| TABLE.iter().find(|(_, exts)| exts.contains(&ext.as_str())))
+        .map_or("Other", |(cat, _)| cat)
+}
+
+/// `YYYY-MM` (UTC) for unix seconds. Civil-from-days, H. Hinnant.
+fn year_month(secs: u64) -> String {
+    let z = (secs / DAY_SECS) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}")
+}
+
+fn sha256_file(path: &Path) -> Result<String> {
+    let mut f = fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0; 1 << 20];
+    loop {
+        match f.read(&mut buf)? {
+            0 => break,
+            n => h.update(&buf[..n]),
+        }
+    }
+    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn secs(t: SystemTime) -> u64 {
+    t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// Short host name (`LukserMacBook.local` → `LukserMacBook`).
+fn host() -> String {
+    let h = gethostname::gethostname().to_string_lossy().into_owned();
+    h.split('.').next().unwrap_or(&h).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(dir: &Path, min_age_days: u32) -> ArchiveConfig {
+        ArchiveConfig {
+            remote: "g".into(),
+            path: "Archive".into(),
+            encrypt: false,
+            password_command: None,
+            sources: vec![dir.into()],
+            min_age_days,
+            partial_suffixes: vec![".part".into()],
+        }
+    }
+
+    #[test]
+    fn year_month_known_dates() {
+        assert_eq!(year_month(0), "1970-01");
+        assert_eq!(year_month(951_782_400), "2000-02"); // 2000-02-29
+        assert_eq!(year_month(1_709_251_200), "2024-03"); // 2024-03-01
+    }
+
+    #[test]
+    fn categories() {
+        assert_eq!(category("a.PDF"), "Documents");
+        assert_eq!(category("x.tar.gz"), "Archives");
+        assert_eq!(category("noext"), "Other");
+    }
+
+    #[test]
+    fn plan_skips_dedups_and_disambiguates() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path();
+        fs::write(p.join("a.pdf"), "same").unwrap();
+        fs::write(p.join("b.pdf"), "same").unwrap();
+        fs::write(p.join("c.zip.part"), "x").unwrap();
+        fs::write(p.join(".DS_Store"), "x").unwrap();
+        fs::create_dir(p.join("folder")).unwrap();
+
+        // Fresh files with min_age 0 are eligible; with 7 days they are not.
+        let far_future = state::now() + 400 * DAY_SECS;
+        let items = plan(&cfg(p, 7), &Manifest::default(), state::now()).unwrap();
+        assert!(
+            items
+                .iter()
+                .all(|i| matches!(i.action, Action::Skip { .. }))
+        );
+
+        let items = plan(&cfg(p, 0), &Manifest::default(), far_future).unwrap();
+        let actions: Vec<_> = items.iter().map(|i| &i.action).collect();
+        assert_eq!(items.len(), 4, "hidden file not listed");
+        let Action::Archive { dest, sha256 } = actions[0] else {
+            panic!("{actions:?}")
+        };
+        assert!(dest.starts_with("Documents/") && dest.ends_with("/a.pdf"));
+        assert_eq!(
+            actions[1],
+            &Action::Dedup {
+                dest: dest.clone(),
+                sha256: sha256.clone()
+            }
+        );
+        assert!(matches!(actions[2], Action::Skip { reason } if reason.contains("progress")));
+        assert!(matches!(actions[3], Action::Skip { reason } if reason.contains("directory")));
+    }
+
+    #[test]
+    fn plan_disambiguates_taken_dest() {
+        let d = tempfile::tempdir().unwrap();
+        fs::write(d.path().join("a.pdf"), "new").unwrap();
+        let first = plan(&cfg(d.path(), 0), &Manifest::default(), state::now()).unwrap();
+        let Action::Archive { dest, .. } = &first[0].action else {
+            panic!()
+        };
+        let known = Manifest::parse(&format!(
+            r#"{{"archived_at":0,"host":"h","source":"/x","dest":"{dest}","sha256":"other","size":1}}"#
+        ));
+        let again = plan(&cfg(d.path(), 0), &known, state::now()).unwrap();
+        let Action::Archive { dest: d2, sha256 } = &again[0].action else {
+            panic!()
+        };
+        assert_eq!(
+            d2,
+            &dest.replace("/a.pdf", &format!("/{}/a.pdf", &sha256[..8]))
+        );
+    }
+}

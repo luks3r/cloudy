@@ -475,7 +475,8 @@ pub fn find<'a>(known: &'a Manifest, query: &str) -> Vec<&'a Entry> {
 }
 
 /// Download `dest` into `to_dir`, verifying content against the manifest.
-/// Downloads to a hidden sibling and publishes only a verified file, never
+/// Downloads into a unique private temp dir inside `to_dir` (removed with
+/// everything this call created) and publishes only a verified file, never
 /// replacing an existing one.
 pub fn get(store: &Store, known: &Manifest, dest: &str, to_dir: &Path) -> Result<PathBuf> {
     let Some(sha) = known.sha_at(dest) else {
@@ -484,18 +485,19 @@ pub fn get(store: &Store, known: &Manifest, dest: &str, to_dir: &Path) -> Result
     let name = dest.rsplit('/').next().unwrap_or(dest);
     let target = to_dir.join(name);
     ensure!(!target.exists(), "{} already exists", target.display());
-    let tmp = to_dir.join(format!(".{name}.cloudy-{}", std::process::id()));
-    let result = (|| {
-        store.download(dest, &tmp)?;
-        ensure!(
-            sha256_file(&tmp)? == sha,
-            "downloaded {dest} does not match manifest hash"
-        );
-        // hard_link fails if target appeared meanwhile; rename would replace it.
-        fs::hard_link(&tmp, &target).with_context(|| format!("publish {}", target.display()))
-    })();
-    let _ = fs::remove_file(&tmp);
-    result.map(|()| target)
+    let tmp_dir = tempfile::Builder::new()
+        .prefix(".cloudy-get-")
+        .tempdir_in(to_dir)
+        .context("create temp dir")?;
+    let tmp = tmp_dir.path().join(name);
+    store.download(dest, &tmp)?;
+    ensure!(
+        sha256_file(&tmp)? == sha,
+        "downloaded {dest} does not match manifest hash"
+    );
+    // hard_link fails if target appeared meanwhile; rename would replace it.
+    fs::hard_link(&tmp, &target).with_context(|| format!("publish {}", target.display()))?;
+    Ok(target)
 }
 
 fn trash(path: &Path) -> Result<()> {
@@ -737,6 +739,26 @@ mod tests {
         fs::write(&item.src, "new").unwrap();
         assert!(c.restore(&item.src).is_err());
         assert_eq!(fs::read_to_string(&item.src).unwrap(), "new");
+    }
+
+    #[test]
+    fn failed_get_leaves_target_dir_untouched() {
+        let d = tempfile::tempdir().unwrap();
+        let store = crate::store::test_store(&d.path().join("remote"), true);
+        let known = Manifest::parse(
+            r#"{"archived_at":0,"host":"h","source":"/x","dest":"Docs/x.pdf","sha256":"ab","size":1}"#,
+        );
+        let out = d.path().join("out");
+        fs::create_dir(&out).unwrap();
+        // Former predictable temp name must survive a failed download.
+        let bystander = out.join(format!(".x.pdf.cloudy-{}", std::process::id()));
+        fs::write(&bystander, "keep").unwrap();
+        assert!(get(&store, &known, "Docs/x.pdf", &out).is_err());
+        let left: Vec<_> = fs::read_dir(&out)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(left, vec![bystander]);
     }
 
     #[test]

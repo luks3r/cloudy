@@ -219,28 +219,32 @@ fn obscure(pw: &str) -> Result<String> {
     Ok(String::from_utf8(out.stdout)?.trim().to_string())
 }
 
+/// Real rclone against a `:local:` connection-string remote (no rclone.conf).
+#[cfg(test)]
+pub fn test_store(root: &Path, encrypt: bool) -> Store {
+    let cfg = ArchiveConfig {
+        remote: "x".into(),
+        path: root.to_str().unwrap().into(),
+        encrypt,
+        password_command: Some("echo test-password".into()),
+        sources: vec![],
+        min_age_days: 0,
+        partial_suffixes: vec![],
+    };
+    let remote = RcloneRemote {
+        name: ":local",
+        profile: crate::remote::Profile::Gdrive,
+    };
+    Store::open(&cfg, &remote).unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remote::Profile;
     use std::fs;
 
-    /// Real rclone against a `:local:` connection-string remote (no rclone.conf).
     fn store(root: &Path, encrypt: bool) -> Store {
-        let cfg = ArchiveConfig {
-            remote: "x".into(),
-            path: root.to_str().unwrap().into(),
-            encrypt,
-            password_command: Some("echo test-password".into()),
-            sources: vec![],
-            min_age_days: 0,
-            partial_suffixes: vec![],
-        };
-        let remote = RcloneRemote {
-            name: ":local",
-            profile: Profile::Gdrive,
-        };
-        Store::open(&cfg, &remote).unwrap()
+        test_store(root, encrypt)
     }
 
     fn check_verify(encrypt: bool) {

@@ -25,7 +25,7 @@ Autonomous personal data management across devices and remotes: backup, archive,
 ## Phases
 1. Archive: Downloads → encrypted Google Drive, dedup, trash after verify. ← current
 2. Backup: restic over rclone to Google Drive (scaffold exists).
-3. macOS TCC wrapper app (stable identity for Downloads/Documents access).
+3. macOS TCC wrapper app (stable identity for Downloads/Documents access). ✓ ADR-0008
 4. Proton Drive profile.
 5. Linux hydration (read-only rclone mount); organize integration; catalog, search.
 6. macOS native hydration.

@@ -17,11 +17,11 @@ min_age_days = 7            # default
 # partial_suffixes = [".part", ".crdownload", ".download", ".tmp", ".partial"]  # default
 
 # Rules: checked in order before the built-ins (skip git repos: contains ".git";
-# skip installers: *.dmg *.pkg *.msi *.exe *.appimage *.deb *.rpm). First match wins.
+# skip installers: *.dmg *.pkg *.exe *.msi *.deb *.rpm *.appimage *.iso *.apk *.ipa). First match wins.
 # name = glob on the entry name (case-insensitive), contains = path that must exist inside it.
 # action = "skip" keeps it local; "archive" archives it, optionally with its own min_age_days.
 [[archive.rules]]
-name = "*.iso"
+name = "*.torrent"
 action = "skip"
 
 [[archive.rules]]

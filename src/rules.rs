@@ -26,7 +26,12 @@ pub enum RuleAction {
     Archive,
 }
 
-/// Git repos, then re-downloadable installers.
+/// Re-downloadable installers and images; also the `Installers` category.
+pub const INSTALLER_EXTS: &[&str] = &[
+    "dmg", "pkg", "exe", "msi", "deb", "rpm", "appimage", "iso", "apk", "ipa",
+];
+
+/// Git repos, then installers.
 pub fn builtin() -> Vec<Rule> {
     let skip = |name: Option<&str>, contains: Option<&str>| Rule {
         name: name.map(String::from),
@@ -35,7 +40,7 @@ pub fn builtin() -> Vec<Rule> {
         min_age_days: None,
     };
     let mut rules = vec![skip(None, Some(".git"))];
-    for ext in ["dmg", "pkg", "msi", "exe", "appimage", "deb", "rpm"] {
+    for ext in INSTALLER_EXTS {
         rules.push(skip(Some(&format!("*.{ext}")), None));
     }
     rules

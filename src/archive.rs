@@ -211,6 +211,10 @@ pub fn plan(cfg: &ArchiveConfig, known: &Manifest, now: u64) -> Result<Vec<Item>
                 items.push(skip(0, "not a regular file"));
                 continue;
             }
+            if size == 0 {
+                items.push(skip(size, "empty file"));
+                continue;
+            }
             if cfg.partial_suffixes.iter().any(|s| name.ends_with(s)) {
                 items.push(skip(size, "download in progress"));
                 continue;
@@ -559,12 +563,7 @@ fn category(name: &str) -> &'static str {
                 "zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "zst", "lz4",
             ],
         ),
-        (
-            "Installers",
-            &[
-                "dmg", "pkg", "exe", "msi", "deb", "rpm", "appimage", "iso", "apk", "ipa",
-            ],
-        ),
+        ("Installers", rules::INSTALLER_EXTS),
         (
             "Code",
             &[
@@ -692,13 +691,13 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let p = d.path();
         fs::write(p.join("app.dmg"), "x").unwrap();
-        fs::write(p.join("keep.iso"), "x").unwrap();
+        fs::write(p.join("keep.torrent"), "x").unwrap();
         fs::write(p.join("old.pkg"), "x").unwrap();
         fs::create_dir_all(p.join("repo/.git")).unwrap();
         let mut c = cfg(p, 0);
         c.rules = vec![
             rules::Rule {
-                name: Some("*.iso".into()),
+                name: Some("*.torrent".into()),
                 contains: None,
                 action: RuleAction::Skip,
                 min_age_days: None,
@@ -721,7 +720,7 @@ mod tests {
         };
         let items = plan(&c, &Manifest::default(), state::now()).unwrap();
         assert_eq!(reason(&items, "app.dmg"), "rule: name *.dmg");
-        assert_eq!(reason(&items, "keep.iso"), "rule: name *.iso");
+        assert_eq!(reason(&items, "keep.torrent"), "rule: name *.torrent");
         assert_eq!(reason(&items, "repo"), "rule: contains .git");
         assert!(reason(&items, "old.pkg").starts_with("too new (0d < 30d)"));
         let later = state::now() + 31 * DAY_SECS;

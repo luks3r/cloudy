@@ -45,7 +45,7 @@ state: ~/.local/state/cloudy/{state.json, lock, writer-id, archive-<id>.jsonl}
 `success` · `partial` (some files failed / restic exit 3) · `quota_exhausted` (Drive 750 GB/day) · `skipped` (ledger says quota spent) · `failed`.
 
 ## Limits
-- Archive: top-level regular files only; directories skipped. Age = max(birth time, mtime).
+- Archive: top-level non-empty regular files only; directories skipped. Age = max(birth time, mtime).
 
 ## Next
 - Archive directories (whole-tree, settle by newest mtime).

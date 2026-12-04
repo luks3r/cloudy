@@ -23,6 +23,7 @@ use crate::{
     manifest::{self, Entry, Manifest},
     paths,
     remote::is_upload_limit,
+    rules::{self, RuleAction},
     state::{self, DAY_SECS, Job, Outcome, Run, State},
     store::Store,
 };
@@ -193,12 +194,25 @@ pub fn plan(cfg: &ArchiveConfig, known: &Manifest, now: u64) -> Result<Vec<Item>
             }
             let meta = fs::symlink_metadata(&src)?;
             let size = meta.len();
+            let rule = rules::first_match(&cfg.rules, &src, &name);
+            let min_age = match &rule {
+                Some(r) if r.action == RuleAction::Skip => {
+                    items.push(skip(size, &r.to_string()));
+                    continue;
+                }
+                Some(r) => r.min_age_days.map_or(min_age, |d| u64::from(d) * DAY_SECS),
+                None => min_age,
+            };
             if meta.is_dir() {
                 items.push(skip(0, "directory (not supported yet)"));
                 continue;
             }
             if !meta.is_file() {
                 items.push(skip(0, "not a regular file"));
+                continue;
+            }
+            if size == 0 {
+                items.push(skip(size, "empty file"));
                 continue;
             }
             if cfg.partial_suffixes.iter().any(|s| name.ends_with(s)) {
@@ -209,7 +223,7 @@ pub fn plan(cfg: &ArchiveConfig, known: &Manifest, now: u64) -> Result<Vec<Item>
             let modified = secs(meta.modified()?);
             let age = now.saturating_sub(born.map_or(modified, |b| b.max(modified)));
             if age < min_age {
-                let why = format!("too new ({}d < {}d)", age / DAY_SECS, cfg.min_age_days);
+                let why = format!("too new ({}d < {}d)", age / DAY_SECS, min_age / DAY_SECS);
                 items.push(skip(size, &why));
                 continue;
             }
@@ -549,12 +563,7 @@ fn category(name: &str) -> &'static str {
                 "zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "zst", "lz4",
             ],
         ),
-        (
-            "Installers",
-            &[
-                "dmg", "pkg", "exe", "msi", "deb", "rpm", "appimage", "iso", "apk", "ipa",
-            ],
-        ),
+        ("Installers", rules::INSTALLER_EXTS),
         (
             "Code",
             &[
@@ -622,6 +631,7 @@ mod tests {
             sources: vec![dir.into()],
             min_age_days,
             partial_suffixes: vec![".part".into()],
+            rules: Vec::new(),
         }
     }
 
@@ -674,6 +684,48 @@ mod tests {
         );
         assert!(matches!(actions[2], Action::Skip { reason } if reason.contains("progress")));
         assert!(matches!(actions[3], Action::Skip { reason } if reason.contains("directory")));
+    }
+
+    #[test]
+    fn plan_applies_rules() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path();
+        fs::write(p.join("app.dmg"), "x").unwrap();
+        fs::write(p.join("keep.torrent"), "x").unwrap();
+        fs::write(p.join("old.pkg"), "x").unwrap();
+        fs::create_dir_all(p.join("repo/.git")).unwrap();
+        let mut c = cfg(p, 0);
+        c.rules = vec![
+            rules::Rule {
+                name: Some("*.torrent".into()),
+                contains: None,
+                action: RuleAction::Skip,
+                min_age_days: None,
+            },
+            rules::Rule {
+                name: Some("*.pkg".into()),
+                contains: None,
+                action: RuleAction::Archive,
+                min_age_days: Some(30),
+            },
+        ];
+        let reason = |items: &[Item], n: &str| match &items
+            .iter()
+            .find(|i| i.src.ends_with(n))
+            .unwrap()
+            .action
+        {
+            Action::Skip { reason } => reason.clone(),
+            a => format!("{a:?}"),
+        };
+        let items = plan(&c, &Manifest::default(), state::now()).unwrap();
+        assert_eq!(reason(&items, "app.dmg"), "rule: name *.dmg");
+        assert_eq!(reason(&items, "keep.torrent"), "rule: name *.torrent");
+        assert_eq!(reason(&items, "repo"), "rule: contains .git");
+        assert!(reason(&items, "old.pkg").starts_with("too new (0d < 30d)"));
+        let later = state::now() + 31 * DAY_SECS;
+        let items = plan(&c, &Manifest::default(), later).unwrap();
+        assert!(reason(&items, "old.pkg").starts_with("Archive"));
     }
 
     #[test]

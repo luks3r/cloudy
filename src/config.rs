@@ -6,7 +6,10 @@ use std::{collections::BTreeMap, path::Path, path::PathBuf};
 use anyhow::{Context, Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::remote::{Profile, RcloneRemote};
+use crate::{
+    remote::{Profile, RcloneRemote},
+    rules::Rule,
+};
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -63,6 +66,9 @@ pub struct ArchiveConfig {
     /// Suffixes of in-progress downloads; never archived.
     #[serde(default = "default_partial_suffixes")]
     pub partial_suffixes: Vec<String>,
+    /// Checked before the built-in rules (`rules::builtin`); first match wins.
+    #[serde(default)]
+    pub rules: Vec<Rule>,
 }
 
 fn default_pack_size_mib() -> u32 {
@@ -115,6 +121,9 @@ impl Config {
                 "archive.path must not contain quotes"
             );
             ensure!(!a.sources.is_empty(), "archive.sources is empty");
+            for r in &a.rules {
+                r.validate()?;
+            }
             for p in &a.sources {
                 ensure!(
                     p.is_absolute(),
@@ -166,6 +175,7 @@ mod tests {
         let a = cfg.archive().unwrap();
         assert!(a.encrypt);
         assert_eq!(a.min_age_days, 7);
+        assert!(!a.rules.is_empty());
     }
 
     #[test]

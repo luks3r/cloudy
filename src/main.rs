@@ -7,6 +7,7 @@ mod config;
 mod manifest;
 mod paths;
 mod remote;
+mod rules;
 mod state;
 mod store;
 

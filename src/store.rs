@@ -249,6 +249,7 @@ pub fn test_store(root: &Path, encrypt: bool) -> Store {
         sources: vec![],
         min_age_days: 0,
         partial_suffixes: vec![],
+        rules: vec![],
     };
     let remote = RcloneRemote {
         name: ":local",

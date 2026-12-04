@@ -7,3 +7,5 @@
 | [0003](0003-nix-generates-config.md) | Nix generates config; app is Nix-agnostic; XDG paths on all OSes | accepted |
 | [0004](0004-single-crate.md) | Single crate until real boundaries appear | accepted |
 | [0005](0005-json-state.md) | JSON state file until a catalog is needed | accepted |
+| [0006](0006-encrypted-archive.md) | Archive: encrypted rclone files, manifest as truth, trash after verify | accepted |
+| [0007](0007-cli-first-no-daemon.md) | CLI first, no daemon yet | accepted |

@@ -12,7 +12,8 @@ use serde::Deserialize;
 
 use crate::{
     config::Config,
-    state::{self, DAY_SECS, Outcome, Run, State},
+    remote::is_upload_limit,
+    state::{self, Job, Outcome, Run, State},
 };
 
 /// restic exit code: snapshot written but some source files were unreadable.
@@ -22,20 +23,21 @@ const RESTIC_NO_REPO: i32 = 10;
 const STDERR_TAIL: usize = 20;
 
 /// restic invocation preconfigured with repo, rclone args and password.
-fn restic(cfg: &Config) -> Command {
-    let remote = cfg.backup_remote();
+fn restic(cfg: &Config) -> Result<Command> {
+    let b = cfg.backup()?;
+    let remote = cfg.remote(&b.remote)?;
     let mut cmd = Command::new("restic");
     cmd.arg("--repo")
-        .arg(remote.restic_repo(&cfg.backup.repo_path))
+        .arg(remote.restic_repo(&b.repo_path))
         .arg("--option")
         .arg(format!("rclone.args={}", remote.restic_rclone_args()))
         .arg("--password-command")
-        .arg(&cfg.backup.password_command);
-    cmd
+        .arg(&b.password_command);
+    Ok(cmd)
 }
 
 pub fn init(cfg: &Config) -> Result<()> {
-    let status = restic(cfg).arg("init").status().context("spawn restic")?;
+    let status = restic(cfg)?.arg("init").status().context("spawn restic")?;
     anyhow::ensure!(status.success(), "restic init failed: {status}");
     Ok(())
 }
@@ -48,45 +50,34 @@ struct Message {
 }
 
 pub fn run(cfg: &Config, dry_run: bool) -> Result<Run> {
-    let remote = cfg.backup_remote();
+    let b = cfg.backup()?;
+    let remote = cfg.remote(&b.remote)?;
     let state_dir = crate::paths::state_dir();
+    let _lock = state::lock(&state_dir)?;
     let mut st = State::load(&state_dir)?;
     let started = state::now();
 
-    if let Some(limit) = remote.profile.limits().daily_upload_bytes {
-        let used = st.uploaded_since(remote.name, started.saturating_sub(DAY_SECS));
-        if used >= limit {
-            let run = Run {
-                started,
-                finished: started,
-                remote: remote.name.into(),
-                outcome: Outcome::Skipped,
-                bytes_uploaded: 0,
-                snapshot_id: None,
-                message: Some(format!(
-                    "daily upload quota spent: {used}/{limit} bytes in last 24h"
-                )),
-            };
-            return record(&mut st, run, dry_run);
-        }
+    if let Some(msg) = st.quota_spent(&remote, started) {
+        let run = Run::skipped(Job::Backup, remote.name, started, msg);
+        return record(&mut st, run, dry_run);
     }
 
-    let mut cmd = restic(cfg);
+    let mut cmd = restic(cfg)?;
     cmd.arg("backup")
         .arg("--json")
         .arg("--exclude-caches")
         .arg("--pack-size")
-        .arg(cfg.backup.pack_size_mib.to_string());
-    for e in &cfg.backup.excludes {
+        .arg(b.pack_size_mib.to_string());
+    for e in &b.excludes {
         cmd.arg("--exclude").arg(e);
     }
-    for t in &cfg.backup.tags {
+    for t in &b.tags {
         cmd.arg("--tag").arg(t);
     }
     if dry_run {
         cmd.arg("--dry-run");
     }
-    cmd.args(&cfg.backup.paths);
+    cmd.args(&b.paths);
 
     let mut child = cmd
         .stdout(Stdio::piped())
@@ -140,6 +131,7 @@ pub fn run(cfg: &Config, dry_run: bool) -> Result<Run> {
     };
 
     let run = Run {
+        job: Job::Backup,
         started,
         finished: state::now(),
         remote: remote.name.into(),
@@ -159,29 +151,14 @@ fn record(st: &mut State, run: Run, dry_run: bool) -> Result<Run> {
     Ok(run)
 }
 
-/// Heuristic: rclone surfaces Drive's daily cap as a 403 rate-limit error
-/// mentioning upload limits.
-fn is_upload_limit(stderr: &str) -> bool {
-    let s = stderr.to_ascii_lowercase();
-    s.contains("upload limit") || s.contains("uploadlimitexceeded")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn detects_drive_upload_limit() {
-        assert!(is_upload_limit(
-            "Fatal error: googleapi: Error 403: User rate limit exceeded, Upload limit reached"
-        ));
-        assert!(!is_upload_limit("connection reset by peer"));
-    }
-
-    #[test]
     fn restic_command_shape() {
         let cfg = Config::parse(include_str!("../examples/config.toml")).unwrap();
-        let cmd = restic(&cfg);
+        let cmd = restic(&cfg).unwrap();
         let args: Vec<_> = cmd
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())

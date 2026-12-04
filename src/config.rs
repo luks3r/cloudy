@@ -3,7 +3,7 @@
 
 use std::{collections::BTreeMap, path::Path, path::PathBuf};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::remote::{Profile, RcloneRemote};
@@ -12,7 +12,8 @@ use crate::remote::{Profile, RcloneRemote};
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub remotes: BTreeMap<String, RemoteConfig>,
-    pub backup: BackupConfig,
+    pub backup: Option<BackupConfig>,
+    pub archive: Option<ArchiveConfig>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -41,8 +42,45 @@ pub struct BackupConfig {
     pub pack_size_mib: u32,
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArchiveConfig {
+    /// Key into `remotes`.
+    pub remote: String,
+    /// Folder inside the remote.
+    #[serde(default = "default_archive_path")]
+    pub path: String,
+    /// Encrypt names and contents with rclone crypt (ADR-0006).
+    #[serde(default = "default_true")]
+    pub encrypt: bool,
+    /// Shell command printing the crypt password. Required when `encrypt`.
+    pub password_command: Option<String>,
+    /// Directories whose top-level files get archived.
+    pub sources: Vec<PathBuf>,
+    /// Files younger than this (by max of birth time and mtime) stay local.
+    #[serde(default = "default_min_age_days")]
+    pub min_age_days: u32,
+    /// Suffixes of in-progress downloads; never archived.
+    #[serde(default = "default_partial_suffixes")]
+    pub partial_suffixes: Vec<String>,
+}
+
 fn default_pack_size_mib() -> u32 {
     64
+}
+fn default_archive_path() -> String {
+    "Archive".into()
+}
+fn default_true() -> bool {
+    true
+}
+fn default_min_age_days() -> u32 {
+    7
+}
+fn default_partial_suffixes() -> Vec<String> {
+    [".part", ".crdownload", ".download", ".tmp", ".partial"]
+        .map(String::from)
+        .into()
 }
 
 impl Config {
@@ -59,22 +97,56 @@ impl Config {
     }
 
     fn validate(&self) -> Result<()> {
-        if !self.remotes.contains_key(&self.backup.remote) {
-            bail!("backup.remote `{}` not in [remotes]", self.backup.remote);
+        if let Some(b) = &self.backup {
+            self.remote(&b.remote)?;
+            ensure!(!b.paths.is_empty(), "backup.paths is empty");
+            for p in &b.paths {
+                ensure!(p.is_absolute(), "backup path not absolute: {}", p.display());
+            }
         }
-        ensure!(!self.backup.paths.is_empty(), "backup.paths is empty");
-        for p in &self.backup.paths {
-            ensure!(p.is_absolute(), "backup path not absolute: {}", p.display());
+        if let Some(a) = &self.archive {
+            self.remote(&a.remote)?;
+            ensure!(
+                !a.encrypt || a.password_command.is_some(),
+                "archive.encrypt needs archive.password_command"
+            );
+            ensure!(
+                !a.path.contains('"'),
+                "archive.path must not contain quotes"
+            );
+            ensure!(!a.sources.is_empty(), "archive.sources is empty");
+            for p in &a.sources {
+                ensure!(
+                    p.is_absolute(),
+                    "archive source not absolute: {}",
+                    p.display()
+                );
+            }
         }
         Ok(())
     }
 
-    pub fn backup_remote(&self) -> RcloneRemote<'_> {
-        let r = &self.remotes[&self.backup.remote];
-        RcloneRemote {
+    pub fn remote(&self, key: &str) -> Result<RcloneRemote<'_>> {
+        let r = self
+            .remotes
+            .get(key)
+            .ok_or_else(|| anyhow!("remote `{key}` not in [remotes]"))?;
+        Ok(RcloneRemote {
             name: &r.rclone_remote,
             profile: r.profile,
-        }
+        })
+    }
+
+    pub fn backup(&self) -> Result<&BackupConfig> {
+        self.backup
+            .as_ref()
+            .ok_or_else(|| anyhow!("no [backup] section in config"))
+    }
+
+    pub fn archive(&self) -> Result<&ArchiveConfig> {
+        self.archive
+            .as_ref()
+            .ok_or_else(|| anyhow!("no [archive] section in config"))
     }
 }
 
@@ -82,18 +154,32 @@ impl Config {
 mod tests {
     use super::*;
 
+    const EXAMPLE: &str = include_str!("../examples/config.toml");
+
     #[test]
     fn example_config_parses() {
-        let cfg = Config::parse(include_str!("../examples/config.toml")).unwrap();
-        assert_eq!(cfg.backup_remote().profile, Profile::Gdrive);
+        let cfg = Config::parse(EXAMPLE).unwrap();
+        assert_eq!(
+            cfg.remote(&cfg.backup().unwrap().remote).unwrap().profile,
+            Profile::Gdrive
+        );
+        let a = cfg.archive().unwrap();
+        assert!(a.encrypt);
+        assert_eq!(a.min_age_days, 7);
     }
 
     #[test]
     fn unknown_remote_rejected() {
-        let text = include_str!("../examples/config.toml").replace(
-            "remote = \"gdrive\"           # key",
-            "remote = \"nope\" # key",
-        );
+        let text = EXAMPLE.replace("remote = \"gdrive\"", "remote = \"nope\"");
         assert!(Config::parse(&text).is_err());
+    }
+
+    #[test]
+    fn encrypt_requires_password() {
+        let text = "[remotes.g]\nrclone_remote = \"g\"\nprofile = \"gdrive\"\n\
+                    [archive]\nremote = \"g\"\nsources = [\"/tmp\"]\n";
+        assert!(Config::parse(text).is_err());
+        let plain = format!("{text}encrypt = false\n");
+        assert!(Config::parse(&plain).is_ok());
     }
 }

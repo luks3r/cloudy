@@ -1,11 +1,23 @@
 # Reference config. Mirrors src/config.rs. HM module generates the same shape from `services.cloudy.settings`.
+# Both [backup] and [archive] are optional; each enables its command.
 
 [remotes.gdrive]
 rclone_remote = "gdrive"   # name in rclone.conf (run `rclone config` once)
 profile = "gdrive"          # gdrive | proton_drive
 
+[archive]
+remote = "gdrive"
+path = "Archive"            # folder in the remote (default)
+encrypt = true              # default; rclone crypt, Drive sees only ciphertext names/contents
+# Store the password somewhere besides this machine (e.g. Proton Pass): without it the archive is unreadable.
+# macOS: security add-generic-password -s cloudy-archive -a "$USER" -w
+password_command = "security find-generic-password -s cloudy-archive -w"
+sources = ["/Users/me/Downloads"]
+min_age_days = 7            # default
+# partial_suffixes = [".part", ".crdownload", ".download", ".tmp", ".partial"]  # default
+
 [backup]
-remote = "gdrive"           # key in [remotes]
+remote = "gdrive"
 repo_path = "restic"        # folder inside the remote
 # macOS: security add-generic-password -s cloudy-restic -a "$USER" -w
 # Linux: secret-tool store --label=cloudy-restic service cloudy-restic

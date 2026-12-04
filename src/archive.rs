@@ -76,15 +76,20 @@ impl Item {
     }
 
     /// Take the planned file version away from `src`: atomic rename into a
-    /// private dir on the same filesystem, then identity check. Whatever was
-    /// moved is put back if it is not the planned version. `None` = changed.
-    fn claim(&self) -> Result<Option<Claimed>> {
+    /// fresh exclusive dir on the same filesystem, then identity and content
+    /// (`sha256`) check. Whatever was moved is put back if it is not the
+    /// planned version. `None` = changed. Never auto-deletes: an interrupted
+    /// claim stays in its `.cloudy-claim-*` dir.
+    fn claim(&self, sha256: &str) -> Result<Option<Claimed>> {
         let fp = self.fp.context("no fingerprint")?;
         let (Some(parent), Some(name)) = (self.src.parent(), self.src.file_name()) else {
             bail!("bad path");
         };
-        let dir = parent.join(format!(".cloudy-claim-{}", std::process::id()));
-        fs::create_dir_all(&dir).context("create claim dir")?;
+        let dir = tempfile::Builder::new()
+            .prefix(".cloudy-claim-")
+            .tempdir_in(parent)
+            .context("create claim dir")?
+            .keep();
         let claimed = Claimed {
             path: dir.join(name),
             dir,
@@ -94,7 +99,9 @@ impl Item {
             return Err(e).context("claim");
         }
         let now = Fingerprint::of(&fs::symlink_metadata(&claimed.path)?);
-        if now.same_version(&fp) {
+        // Hash too: same_version ignores ctime, so a same-size write with
+        // mtime restored would otherwise pass.
+        if now.same_version(&fp) && sha256_file(&claimed.path)? == sha256 {
             return Ok(Some(claimed));
         }
         claimed.restore(&self.src)?;
@@ -325,7 +332,7 @@ pub fn run(cfg: &Config) -> Result<Run> {
 
     // Record + trash, unless the file changed since it was planned and hashed.
     let mut commit = |item: &Item, dest: &str, sha256: &str, dedup: bool, t: &mut Tally| {
-        let claimed = match item.claim() {
+        let claimed = match item.claim(sha256) {
             Ok(Some(c)) => c,
             Ok(_) => {
                 t.failed += 1;
@@ -680,6 +687,13 @@ mod tests {
         assert!(!items[0].unchanged());
     }
 
+    fn sha(i: &Item) -> String {
+        match &i.action {
+            Action::Archive { sha256, .. } | Action::Dedup { sha256, .. } => sha256.clone(),
+            Action::Skip { .. } => panic!("skipped"),
+        }
+    }
+
     fn planned(d: &Path, name: &str, body: &str) -> Item {
         fs::write(d.join(name), body).unwrap();
         plan(&cfg(d, 0), &Manifest::default(), state::now())
@@ -702,7 +716,10 @@ mod tests {
     fn claim_takes_planned_version() {
         let d = tempfile::tempdir().unwrap();
         let item = planned(d.path(), "a.pdf", "v1");
-        let c = item.claim().unwrap().expect("unchanged file is claimed");
+        let c = item
+            .claim(&sha(&item))
+            .unwrap()
+            .expect("unchanged file is claimed");
         assert!(!item.src.exists());
         assert_eq!(fs::read_to_string(&c.path).unwrap(), "v1");
         c.restore(&item.src).unwrap();
@@ -715,7 +732,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let item = planned(d.path(), "a.pdf", "v1");
         fs::write(&item.src, "v2 longer").unwrap(); // in-place write: same inode
-        assert!(item.claim().unwrap().is_none());
+        assert!(item.claim(&sha(&item)).unwrap().is_none());
         assert_eq!(fs::read_to_string(&item.src).unwrap(), "v2 longer");
         assert!(no_claim_dirs(d.path()));
     }
@@ -726,16 +743,46 @@ mod tests {
         let item = planned(d.path(), "a.pdf", "v1");
         fs::remove_file(&item.src).unwrap();
         fs::write(&item.src, "v1").unwrap(); // new inode, same bytes
-        assert!(item.claim().unwrap().is_none());
+        assert!(item.claim(&sha(&item)).unwrap().is_none());
         assert_eq!(fs::read_to_string(&item.src).unwrap(), "v1");
         assert!(no_claim_dirs(d.path()));
+    }
+
+    #[test]
+    fn claim_refuses_same_size_change_with_restored_mtime() {
+        let d = tempfile::tempdir().unwrap();
+        let item = planned(d.path(), "a.pdf", "v1");
+        let mtime = fs::metadata(&item.src).unwrap().modified().unwrap();
+        fs::write(&item.src, "v2").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&item.src)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        assert!(item.claim(&sha(&item)).unwrap().is_none());
+        assert_eq!(fs::read_to_string(&item.src).unwrap(), "v2");
+        assert!(no_claim_dirs(d.path()));
+    }
+
+    #[test]
+    fn claims_never_collide() {
+        let d = tempfile::tempdir().unwrap();
+        let first = planned(d.path(), "a.pdf", "first");
+        let c1 = first.claim(&sha(&first)).unwrap().unwrap();
+        // Same name again while the first claim is still pending (orphaned).
+        let second = planned(d.path(), "a.pdf", "second");
+        let c2 = second.claim(&sha(&second)).unwrap().unwrap();
+        assert_ne!(c1.dir, c2.dir);
+        assert_eq!(fs::read_to_string(&c1.path).unwrap(), "first");
+        assert_eq!(fs::read_to_string(&c2.path).unwrap(), "second");
     }
 
     #[test]
     fn restore_never_clobbers_new_file() {
         let d = tempfile::tempdir().unwrap();
         let item = planned(d.path(), "a.pdf", "v1");
-        let c = item.claim().unwrap().unwrap();
+        let c = item.claim(&sha(&item)).unwrap().unwrap();
         fs::write(&item.src, "new").unwrap();
         assert!(c.restore(&item.src).is_err());
         assert_eq!(fs::read_to_string(&item.src).unwrap(), "new");

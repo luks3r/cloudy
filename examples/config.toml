@@ -1,0 +1,16 @@
+# Reference config. Mirrors src/config.rs. HM module generates the same shape from `services.cloudy.settings`.
+
+[remotes.gdrive]
+rclone_remote = "gdrive"   # name in rclone.conf (run `rclone config` once)
+profile = "gdrive"          # gdrive | proton_drive
+
+[backup]
+remote = "gdrive"           # key in [remotes]
+repo_path = "restic"        # folder inside the remote
+# macOS: security add-generic-password -s cloudy-restic -a "$USER" -w
+# Linux: secret-tool store --label=cloudy-restic service cloudy-restic
+password_command = "security find-generic-password -s cloudy-restic -w"
+paths = ["/Users/me/Documents", "/Users/me/Projects"]
+excludes = ["**/node_modules", "**/target", "**/.cache", "**/Library/Caches", "**/Library/CloudStorage", "**/Library/Mobile Documents"]
+tags = ["auto"]
+pack_size_mib = 64

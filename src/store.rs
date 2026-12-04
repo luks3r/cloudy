@@ -13,10 +13,11 @@ use anyhow::{Context, Result, bail, ensure};
 
 use crate::{config::ArchiveConfig, remote::RcloneRemote};
 
-/// Encrypted canary. Missing canary on a non-empty archive = wrong password:
-/// rclone crypt silently skips names it cannot decrypt.
-const KEY_CHECK: &str = ".cloudy/key-check";
-const KEY_CHECK_BODY: &str = "cloudy archive key check v1\n";
+/// Archive identity marker (encrypted in crypt mode). Missing marker on a
+/// non-empty archive = wrong password: rclone crypt silently skips names it
+/// cannot decrypt. Its id also namespaces the local manifest.
+const ID_FILE: &str = ".cloudy/archive-id";
+const ID_PREFIX: &str = "cloudy-archive v1 ";
 /// rclone exit codes for "directory not found" / "file not found".
 const RCLONE_NOT_FOUND: [i32; 2] = [3, 4];
 
@@ -85,20 +86,26 @@ impl Store {
         Ok(out)
     }
 
-    /// Verify the archive key. `create` writes the canary into an empty archive.
-    pub fn check_key(&self, create: bool) -> Result<()> {
-        if self.crypt_password.is_none() {
-            return Ok(());
-        }
-        match self.cat(KEY_CHECK)? {
-            Some(body) if body == KEY_CHECK_BODY => Ok(()),
-            Some(_) => bail!("archive key check has unexpected content"),
+    /// Archive id; doubles as key check. `create` initializes an empty
+    /// archive; otherwise an empty archive yields `None`.
+    pub fn identify(&self, create: bool) -> Result<Option<String>> {
+        match self.cat(ID_FILE)? {
+            Some(body) => match body.trim().strip_prefix(ID_PREFIX) {
+                Some(id) if !id.is_empty() && id.chars().all(|c| c.is_ascii_hexdigit()) => {
+                    Ok(Some(id.to_string()))
+                }
+                _ => bail!("unrecognized {ID_FILE} in {}", self.raw_root),
+            },
             None if !self.raw_is_empty()? => bail!(
-                "archive at {} has data but key check failed: wrong password?",
+                "{} has data but no readable {ID_FILE}: wrong password, or not a cloudy archive",
                 self.raw_root
             ),
-            None if create => self.rcat(KEY_CHECK, KEY_CHECK_BODY.as_bytes()),
-            None => Ok(()),
+            None if create => {
+                let id = crate::state::random_hex(8)?;
+                self.rcat(ID_FILE, format!("{ID_PREFIX}{id}\n").as_bytes())?;
+                Ok(Some(id))
+            }
+            None => Ok(None),
         }
     }
 
@@ -118,22 +125,36 @@ impl Store {
             .map(drop)
     }
 
-    /// Compare local file with its remote copy (hash; for crypt, hash of the
-    /// re-encrypted local data against the stored ciphertext).
+    /// Compare a local file with the remote object at `rel` (hash; for crypt,
+    /// the re-encrypted local data against the stored ciphertext). Names may
+    /// differ (dedup): the check runs on a symlink named like the remote.
+    /// `Ok(false)` = mismatch or missing remote; `Err` = check could not run.
     pub fn verify(&self, local: &Path, rel: &str) -> Result<bool> {
-        let src = local.to_str().context("non-UTF-8 path")?;
         let (dir, name) = rel.rsplit_once('/').unwrap_or(("", rel));
-        ensure!(
-            local.file_name().and_then(|n| n.to_str()) == Some(name),
-            "verify needs matching file names"
-        );
+        let tmp = tempfile::tempdir().context("create verify tempdir")?;
+        let link = tmp.path().join(name);
+        std::os::unix::fs::symlink(std::path::absolute(local)?, &link)?;
+        let src = link.to_str().context("non-UTF-8 path")?;
         let check = if self.crypt_password.is_some() {
             "cryptcheck"
         } else {
             "check"
         };
-        let out = self.rclone(&[check, "--one-way", src, &self.path(dir)], None)?;
-        Ok(out.status.success())
+        let out = self.rclone(
+            &[check, "--one-way", "--copy-links", src, &self.path(dir)],
+            None,
+        )?;
+        if out.status.success() {
+            return Ok(true);
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        ensure!(
+            stderr.contains("differences found"),
+            "rclone {check} {}: {}",
+            out.status,
+            last_line(&out.stderr)
+        );
+        Ok(false)
     }
 
     pub fn download(&self, rel: &str, local: &Path) -> Result<()> {

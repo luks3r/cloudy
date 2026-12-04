@@ -111,12 +111,12 @@ fn real_main() -> Result<ExitCode> {
         Cmd::Archive(ArchiveCmd::Run) => return finish(&archive::run(&load()?)?),
         Cmd::Archive(ArchiveCmd::Plan { json }) => {
             let cfg = load()?;
-            let (_, known) = archive::open(&cfg, false)?;
+            let known = archive::open(&cfg, false)?.manifest;
             let items = archive::plan(cfg.archive()?, &known, state::now())?;
             print_plan(&items, json)?;
         }
         Cmd::Archive(ArchiveCmd::Find { query, json }) => {
-            let (_, known) = archive::open(&load()?, false)?;
+            let known = archive::open(&load()?, false)?.manifest;
             for e in archive::find(&known, &query) {
                 if json {
                     println!("{}", serde_json::to_string(e)?);
@@ -131,8 +131,11 @@ fn real_main() -> Result<ExitCode> {
             }
         }
         Cmd::Archive(ArchiveCmd::Get { dest, to }) => {
-            let (store, known) = archive::open(&load()?, false)?;
-            println!("{}", archive::get(&store, &known, &dest, &to)?.display());
+            let o = archive::open(&load()?, false)?;
+            println!(
+                "{}",
+                archive::get(&o.store, &o.manifest, &dest, &to)?.display()
+            );
         }
         Cmd::Status { limit, json } => {
             let st = State::load(&paths::state_dir())?;

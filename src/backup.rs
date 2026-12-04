@@ -53,6 +53,7 @@ pub fn run(cfg: &Config, dry_run: bool) -> Result<Run> {
     let b = cfg.backup()?;
     let remote = cfg.remote(&b.remote)?;
     let state_dir = crate::paths::state_dir();
+    let _lock = state::lock(&state_dir)?;
     let mut st = State::load(&state_dir)?;
     let started = state::now();
 

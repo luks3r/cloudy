@@ -7,13 +7,14 @@ Current state only. Decisions: `decisions/index.md`.
 HM module ──generates──▶ ~/.config/cloudy/config.toml
 systemd timer / launchd agent per job ──▶ cloudy {archive,backup} run
 
-archive: scan sources ─▶ plan (age, category, sha256, dedup vs manifest)
+archive: lock ─▶ identify (.cloudy/archive-id) ─▶ plan (age, category,
+         fingerprint, sha256, dedup vs manifest)
          ─▶ rclone copyto --immutable ─▶ :crypt over gdrive:Archive
-         ─▶ cryptcheck ─▶ manifest append+fsync ─▶ OS trash
-         ─▶ mirror manifest to .cloudy/manifests/<host>.jsonl
+         ─▶ cryptcheck ─▶ fingerprint unchanged ─▶ manifest append+fsync ─▶ OS trash
+         ─▶ mirror manifest to .cloudy/manifests/<writer-id>.jsonl
 backup:  restic (--json) ─▶ rclone serve restic --stdio ─▶ gdrive:restic
 
-state: ~/.local/state/cloudy/{state.json, archive-manifest.jsonl}
+state: ~/.local/state/cloudy/{state.json, lock, writer-id, archive-<id>.jsonl}
 ```
 
 ## Modules (`src/`)
@@ -23,11 +24,11 @@ state: ~/.local/state/cloudy/{state.json, archive-manifest.jsonl}
 | `paths` | XDG config/state dirs (same layout on macOS) |
 | `config` | TOML schema, defaults, validation |
 | `remote` | `Profile` (provider limits as data), restic repo URL, upload-limit detection |
-| `store` | archive rclone I/O: crypt layer, key canary, upload/verify/cat/rcat/download |
+| `store` | archive rclone I/O: crypt layer, archive id/key check, upload/verify/cat/rcat/download |
 | `manifest` | archive JSONL entries, sha/dest indexes, local append+fsync |
-| `archive` | plan / run / find / get, categories, trash |
+| `archive` | plan / run / find / get, fingerprints, categories, trash |
 | `backup` | restic invocation, summary parsing, outcome |
-| `state` | run history (all jobs), upload ledger, quota check |
+| `state` | run history (all jobs), upload ledger, quota check, job lock, writer id |
 
 ## CLI
 `archive plan|run|find|get` · `backup run` · `init` (restic repo) · `status` · `config show`

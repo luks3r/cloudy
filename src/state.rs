@@ -1,8 +1,9 @@
-//! Persistent state: run history + upload ledger (ADR-0005).
-//! Single writer; atomic replace on save.
+//! Persistent state: run history + upload ledger (ADR-0005), job lock,
+//! writer id. Jobs hold `lock` from load to save; save is atomic replace.
 
 use std::{
-    fs,
+    fs::{self, File},
+    io::Read,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -88,7 +89,7 @@ impl State {
     pub fn save(&self, dir: &Path) -> Result<()> {
         fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
         let path = Self::file(dir);
-        let tmp = path.with_extension("json.tmp");
+        let tmp = dir.join(format!("state.json.{}.tmp", std::process::id()));
         fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
         fs::rename(&tmp, &path).with_context(|| format!("write {}", path.display()))
     }
@@ -115,6 +116,38 @@ impl State {
         (used >= limit)
             .then(|| format!("daily upload quota spent: {used}/{limit} bytes in last 24h"))
     }
+}
+
+/// Exclusive lock serializing jobs (backup, archive) across processes.
+/// Blocks until free; released when the returned file drops.
+pub fn lock(dir: &Path) -> Result<File> {
+    fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    let f = File::create(dir.join("lock")).context("open job lock")?;
+    if f.try_lock().is_err() {
+        eprintln!("waiting for another cloudy job to finish");
+        f.lock().context("acquire job lock")?;
+    }
+    Ok(f)
+}
+
+/// Persistent random id of this machine's state, e.g. for manifest mirrors.
+pub fn writer_id(dir: &Path) -> Result<String> {
+    let path = dir.join("writer-id");
+    if let Ok(id) = fs::read_to_string(&path) {
+        return Ok(id.trim().to_string());
+    }
+    let id = random_hex(8)?;
+    fs::create_dir_all(dir)?;
+    fs::write(&path, format!("{id}\n")).context("write writer-id")?;
+    Ok(id)
+}
+
+pub fn random_hex(bytes: usize) -> Result<String> {
+    let mut buf = vec![0; bytes];
+    File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut buf))
+        .context("read /dev/urandom")?;
+    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 pub fn now() -> u64 {
@@ -147,6 +180,14 @@ mod tests {
         s.push(run("gdrive", 200, 2));
         s.push(run("proton", 200, 4));
         assert_eq!(s.uploaded_since("gdrive", 150), 2);
+    }
+
+    #[test]
+    fn writer_id_persists() {
+        let d = tempfile::tempdir().unwrap();
+        let id = writer_id(d.path()).unwrap();
+        assert_eq!(id.len(), 16);
+        assert_eq!(writer_id(d.path()).unwrap(), id);
     }
 
     #[test]

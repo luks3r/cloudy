@@ -1,7 +1,8 @@
 //! Archive: move settled top-level files from source dirs (e.g. ~/Downloads)
 //! into the store as `<Category>/<YYYY-MM>/<name>`.
 //! Invariant: a local file goes to the OS trash only after its remote copy
-//! verifies and its manifest entry is synced to disk (ADR-0006).
+//! verifies, the file is unchanged since planning (fingerprint), and its
+//! manifest entry is synced to disk (ADR-0006).
 //! `plan` never mutates; `run` executes a fresh plan.
 
 use std::{
@@ -31,6 +32,39 @@ pub struct Item {
     pub size: u64,
     #[serde(flatten)]
     pub action: Action,
+    /// File identity taken before hashing; `None` for skips.
+    #[serde(skip)]
+    pub fp: Option<Fingerprint>,
+}
+
+/// Changes on any content or metadata write (ctime cannot be set by users).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fingerprint {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+}
+
+impl Fingerprint {
+    fn of(m: &fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            dev: m.dev(),
+            ino: m.ino(),
+            size: m.size(),
+            mtime: (m.mtime(), m.mtime_nsec()),
+            ctime: (m.ctime(), m.ctime_nsec()),
+        }
+    }
+}
+
+impl Item {
+    /// Path still holds the exact file version that was planned and hashed.
+    fn unchanged(&self) -> bool {
+        fs::symlink_metadata(&self.src).is_ok_and(|m| Some(Fingerprint::of(&m)) == self.fp)
+    }
 }
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -70,6 +104,7 @@ pub fn plan(cfg: &ArchiveConfig, known: &Manifest, now: u64) -> Result<Vec<Item>
                 action: Action::Skip {
                     reason: reason.into(),
                 },
+                fp: None,
             };
             let Some(name) = e.file_name().to_str().map(String::from) else {
                 items.push(skip(0, "non-UTF-8 name"));
@@ -101,6 +136,7 @@ pub fn plan(cfg: &ArchiveConfig, known: &Manifest, now: u64) -> Result<Vec<Item>
                 continue;
             }
 
+            let fp = Some(Fingerprint::of(&meta));
             let sha256 = sha256_file(&src)?;
             let existing = known
                 .dest_of(&sha256)
@@ -124,21 +160,46 @@ pub fn plan(cfg: &ArchiveConfig, known: &Manifest, now: u64) -> Result<Vec<Item>
                     Action::Archive { dest, sha256 }
                 }
             };
-            items.push(Item { src, size, action });
+            items.push(Item {
+                src,
+                size,
+                action,
+                fp,
+            });
         }
     }
     Ok(items)
 }
 
-/// Open the store and load all hosts' manifests. `create` initializes an empty archive.
-pub fn open(cfg: &Config, create: bool) -> Result<(Store, Manifest)> {
+pub struct Opened {
+    pub store: Store,
+    /// All writers' entries for this archive.
+    pub manifest: Manifest,
+    /// This archive's local manifest; `None` while the archive is uninitialized.
+    pub local: Option<PathBuf>,
+}
+
+/// Open the store, identify the archive, load its manifests (local + every
+/// writer's mirror). `create` initializes an empty archive.
+pub fn open(cfg: &Config, create: bool) -> Result<Opened> {
     let a = cfg.archive()?;
     let store = Store::open(a, &cfg.remote(&a.remote)?)?;
-    store.check_key(create)?;
-    let mut text = Manifest::read_local(&paths::state_dir())?;
+    let Some(id) = store.identify(create)? else {
+        return Ok(Opened {
+            store,
+            manifest: Manifest::default(),
+            local: None,
+        });
+    };
+    let local = Manifest::local_file(&paths::state_dir(), &id);
+    let mut text = Manifest::read_local(&local)?;
     text.push('\n');
     text += &store.cat(manifest::REMOTE_DIR)?.unwrap_or_default();
-    Ok((store, Manifest::parse(&text)))
+    Ok(Opened {
+        store,
+        manifest: Manifest::parse(&text),
+        local: Some(local),
+    })
 }
 
 #[derive(Default)]
@@ -163,6 +224,7 @@ pub fn run(cfg: &Config) -> Result<Run> {
     let a = cfg.archive()?;
     let remote = cfg.remote(&a.remote)?;
     let state_dir = paths::state_dir();
+    let _lock = state::lock(&state_dir)?;
     let mut st = State::load(&state_dir)?;
     let started = state::now();
 
@@ -173,14 +235,30 @@ pub fn run(cfg: &Config) -> Result<Run> {
         return Ok(run);
     }
 
-    let (store, mut known) = open(cfg, true)?;
+    let Opened {
+        store,
+        manifest: mut known,
+        local,
+    } = open(cfg, true)?;
+    let local = local.context("archive not initialized")?;
+    let mirror = format!(
+        "{}/{}.jsonl",
+        manifest::REMOTE_DIR,
+        state::writer_id(&state_dir)?
+    );
     let items = plan(a, &known, started)?;
     let host = host();
     let mut t = Tally::default();
     let mut quota_hit = false;
     let mut have: HashSet<String> = known.entries.iter().map(|e| e.dest.clone()).collect();
 
+    // Record + trash, unless the file changed since it was planned and hashed.
     let mut commit = |item: &Item, dest: &str, sha256: &str, dedup: bool, t: &mut Tally| {
+        if !item.unchanged() {
+            t.failed += 1;
+            t.error(&item.src, "changed since plan; kept local");
+            return anyhow::Ok(false);
+        }
         let e = Entry {
             archived_at: state::now(),
             host: host.clone(),
@@ -190,14 +268,14 @@ pub fn run(cfg: &Config) -> Result<Run> {
             size: item.size,
             dedup,
         };
-        Manifest::append_local(&state_dir, &e)?;
+        Manifest::append_local(&local, &e)?;
         known.insert(e);
         match trash(&item.src) {
             Ok(()) => t.freed += item.size,
             // Stays local; next run sees it as a duplicate and retries.
             Err(err) => t.error(&item.src, format!("trash: {err:#}")),
         }
-        anyhow::Ok(())
+        anyhow::Ok(true)
     };
 
     // Originals first: a duplicate is trashed only once its content is safe remotely.
@@ -205,6 +283,10 @@ pub fn run(cfg: &Config) -> Result<Run> {
         let Action::Archive { dest, sha256 } = &item.action else {
             continue;
         };
+        if !item.unchanged() {
+            t.error(&item.src, "changed since plan; skipped");
+            continue;
+        }
         if let Err(e) = store.upload(&item.src, dest) {
             let msg = format!("{e:#}");
             if is_upload_limit(&msg) {
@@ -217,10 +299,12 @@ pub fn run(cfg: &Config) -> Result<Run> {
         }
         match store.verify(&item.src, dest) {
             Ok(true) => {
-                commit(item, dest, sha256, false, &mut t)?;
+                // Uploaded bytes count toward quota even if commit refuses.
                 t.uploaded += item.size;
-                t.archived += 1;
                 have.insert(dest.clone());
+                if commit(item, dest, sha256, false, &mut t)? {
+                    t.archived += 1;
+                }
             }
             Ok(false) => {
                 t.failed += 1;
@@ -236,18 +320,33 @@ pub fn run(cfg: &Config) -> Result<Run> {
         let Action::Dedup { dest, sha256 } = &item.action else {
             continue;
         };
-        if have.contains(dest) {
-            commit(item, dest, sha256, true, &mut t)?;
-            t.deduped += 1;
+        if !have.contains(dest) {
+            continue; // original failed this run
+        }
+        // Manifest may be stale (remote object deleted): check the real copy.
+        match store.verify(&item.src, dest) {
+            Ok(true) => {
+                if commit(item, dest, sha256, true, &mut t)? {
+                    t.deduped += 1;
+                }
+            }
+            Ok(false) => {
+                t.failed += 1;
+                t.error(
+                    &item.src,
+                    format!("archived copy {dest} missing or differs; kept local"),
+                );
+            }
+            Err(e) => {
+                t.failed += 1;
+                t.error(&item.src, format!("verify: {e:#}"));
+            }
         }
     }
 
-    let local = Manifest::read_local(&state_dir)?;
-    if !local.is_empty()
-        && let Err(e) = store.rcat(
-            &format!("{}/{host}.jsonl", manifest::REMOTE_DIR),
-            local.as_bytes(),
-        )
+    let text = Manifest::read_local(&local)?;
+    if !text.is_empty()
+        && let Err(e) = store.rcat(&mirror, text.as_bytes())
     {
         t.last_error = Some(format!("manifest sync: {e:#}"));
     }
@@ -294,6 +393,8 @@ pub fn find<'a>(known: &'a Manifest, query: &str) -> Vec<&'a Entry> {
 }
 
 /// Download `dest` into `to_dir`, verifying content against the manifest.
+/// Downloads to a hidden sibling and publishes only a verified file, never
+/// replacing an existing one.
 pub fn get(store: &Store, known: &Manifest, dest: &str, to_dir: &Path) -> Result<PathBuf> {
     let Some(sha) = known.sha_at(dest) else {
         bail!("`{dest}` not in manifest; use `cloudy archive find`");
@@ -301,13 +402,18 @@ pub fn get(store: &Store, known: &Manifest, dest: &str, to_dir: &Path) -> Result
     let name = dest.rsplit('/').next().unwrap_or(dest);
     let target = to_dir.join(name);
     ensure!(!target.exists(), "{} already exists", target.display());
-    store.download(dest, &target)?;
-    ensure!(
-        sha256_file(&target)? == sha,
-        "downloaded {} does not match manifest hash",
-        target.display()
-    );
-    Ok(target)
+    let tmp = to_dir.join(format!(".{name}.cloudy-{}", std::process::id()));
+    let result = (|| {
+        store.download(dest, &tmp)?;
+        ensure!(
+            sha256_file(&tmp)? == sha,
+            "downloaded {dest} does not match manifest hash"
+        );
+        // hard_link fails if target appeared meanwhile; rename would replace it.
+        fs::hard_link(&tmp, &target).with_context(|| format!("publish {}", target.display()))
+    })();
+    let _ = fs::remove_file(&tmp);
+    result.map(|()| target)
 }
 
 fn trash(path: &Path) -> Result<()> {
@@ -477,6 +583,17 @@ mod tests {
         );
         assert!(matches!(actions[2], Action::Skip { reason } if reason.contains("progress")));
         assert!(matches!(actions[3], Action::Skip { reason } if reason.contains("directory")));
+    }
+
+    #[test]
+    fn modified_file_is_not_unchanged() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("a.pdf");
+        fs::write(&f, "v1").unwrap();
+        let items = plan(&cfg(d.path(), 0), &Manifest::default(), state::now()).unwrap();
+        assert!(items[0].unchanged());
+        fs::write(&f, "v2").unwrap();
+        assert!(!items[0].unchanged());
     }
 
     #[test]

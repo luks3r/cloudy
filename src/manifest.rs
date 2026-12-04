@@ -1,12 +1,12 @@
 //! Archive manifest: JSONL, one entry per archived or deduplicated file.
 //! Source of truth for what the archive holds (crypt hides remote hashes).
-//! Each host appends locally and mirrors its file to
-//! `.cloudy/manifests/<host>.jsonl` in the store (ADR-0006).
+//! Local file is per archive id; each machine mirrors it to
+//! `.cloudy/manifests/<writer-id>.jsonl` in the store (ADR-0006).
 
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, OpenOptions},
-    io::Write,
+    io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 
@@ -18,6 +18,7 @@ pub const REMOTE_DIR: &str = ".cloudy/manifests";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Entry {
     pub archived_at: u64,
+    /// Display only; mirrors are keyed by writer id.
     pub host: String,
     /// Original local path.
     pub source: PathBuf,
@@ -70,27 +71,41 @@ impl Manifest {
         self.by_dest.get(dest).map(String::as_str)
     }
 
-    pub fn local_file(state_dir: &Path) -> PathBuf {
-        state_dir.join("archive-manifest.jsonl")
+    /// Local manifest of one archive (id from the store's `.cloudy/archive-id`).
+    pub fn local_file(state_dir: &Path, archive_id: &str) -> PathBuf {
+        state_dir.join(format!("archive-{archive_id}.jsonl"))
     }
 
-    pub fn read_local(state_dir: &Path) -> Result<String> {
-        match fs::read_to_string(Self::local_file(state_dir)) {
+    pub fn read_local(path: &Path) -> Result<String> {
+        match fs::read_to_string(path) {
             Ok(t) => Ok(t),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
             Err(e) => Err(e).context("read local manifest"),
         }
     }
 
-    /// Append + fsync before the local file is trashed.
-    pub fn append_local(state_dir: &Path, e: &Entry) -> Result<()> {
-        fs::create_dir_all(state_dir)?;
+    /// Append + fsync before the local file is trashed. An unterminated tail
+    /// (interrupted append) is closed first so the new entry stays parseable.
+    pub fn append_local(path: &Path, e: &Entry) -> Result<()> {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
         let mut f = OpenOptions::new()
             .create(true)
+            .read(true)
             .append(true)
-            .open(Self::local_file(state_dir))
+            .open(path)
             .context("open local manifest")?;
-        writeln!(f, "{}", serde_json::to_string(e)?)?;
+        let mut line = serde_json::to_string(e)? + "\n";
+        if f.metadata()?.len() > 0 {
+            let mut last = [0];
+            f.seek(SeekFrom::End(-1))?;
+            f.read_exact(&mut last)?;
+            if last[0] != b'\n' {
+                line.insert(0, '\n');
+            }
+        }
+        f.write_all(line.as_bytes())?;
         f.sync_data().context("sync local manifest")
     }
 }
@@ -99,20 +114,31 @@ impl Manifest {
 mod tests {
     use super::*;
 
+    fn entry(dest: &str, sha: &str) -> Entry {
+        Entry {
+            archived_at: 0,
+            host: "h".into(),
+            source: "/x".into(),
+            dest: dest.into(),
+            sha256: sha.into(),
+            size: 1,
+            dedup: false,
+        }
+    }
+
+    #[test]
+    fn append_repairs_unterminated_tail() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("m.jsonl");
+        fs::write(&path, "{\"archived_at\":").unwrap();
+        Manifest::append_local(&path, &entry("a/1", "s1")).unwrap();
+        let m = Manifest::parse(&fs::read_to_string(&path).unwrap());
+        assert_eq!(m.dest_of("s1"), Some("a/1"));
+    }
+
     #[test]
     fn first_entry_wins_and_bad_lines_skipped() {
-        let line = |dest: &str, sha: &str| {
-            serde_json::to_string(&Entry {
-                archived_at: 0,
-                host: "h".into(),
-                source: "/x".into(),
-                dest: dest.into(),
-                sha256: sha.into(),
-                size: 1,
-                dedup: false,
-            })
-            .unwrap()
-        };
+        let line = |dest: &str, sha: &str| serde_json::to_string(&entry(dest, sha)).unwrap();
         let text = format!(
             "{}\nnot json\n{}\n{}\n",
             line("a/1", "s1"),

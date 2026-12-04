@@ -10,3 +10,4 @@
 | [0006](0006-encrypted-archive.md) | Archive: encrypted rclone files, manifest as truth, trash after verify | accepted |
 | [0007](0007-cli-first-no-daemon.md) | CLI first, no daemon yet | accepted |
 | [0008](0008-macos-tcc-runner.md) | macOS TCC runner app spawns cloudy | accepted |
+| [0009](0009-archive-rules.md) | Archive rules: user globs before built-ins (git, installers), first match wins | accepted |

@@ -16,6 +16,19 @@ sources = ["/Users/me/Downloads"]
 min_age_days = 7            # default
 # partial_suffixes = [".part", ".crdownload", ".download", ".tmp", ".partial"]  # default
 
+# Rules: checked in order before the built-ins (skip git repos: contains ".git";
+# skip installers: *.dmg *.pkg *.msi *.exe *.appimage *.deb *.rpm). First match wins.
+# name = glob on the entry name (case-insensitive), contains = path that must exist inside it.
+# action = "skip" keeps it local; "archive" archives it, optionally with its own min_age_days.
+[[archive.rules]]
+name = "*.iso"
+action = "skip"
+
+[[archive.rules]]
+name = "*.pkg"              # overrides the built-in installer skip
+action = "archive"
+min_age_days = 30
+
 [backup]
 remote = "gdrive"
 repo_path = "restic"        # folder inside the remote

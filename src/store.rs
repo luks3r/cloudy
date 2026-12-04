@@ -9,7 +9,7 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 
 use crate::{config::ArchiveConfig, remote::RcloneRemote};
 
@@ -140,21 +140,40 @@ impl Store {
         } else {
             "check"
         };
+        // `--combined -`: one line per file on stdout: `= ` match, `* ` differ,
+        // `+ ` missing on remote, `! ` error. Exit code and stderr summary
+        // can't tell differences from errors ("0 differences found" + errors).
         let out = self.rclone(
-            &[check, "--one-way", "--copy-links", src, &self.path(dir)],
+            &[
+                check,
+                "--one-way",
+                "--copy-links",
+                "--combined",
+                "-",
+                src,
+                &self.path(dir),
+            ],
             None,
         )?;
-        if out.status.success() {
-            return Ok(true);
+        let report = String::from_utf8_lossy(&out.stdout);
+        let marks: Vec<&str> = report
+            .lines()
+            .filter(|l| l.get(2..) == Some(name))
+            .filter_map(|l| l.get(..2))
+            .collect();
+        let fail = |what: &str| {
+            anyhow!(
+                "rclone {check} {what} ({}): {}",
+                out.status,
+                last_line(&out.stderr)
+            )
+        };
+        match marks.as_slice() {
+            ["! "] => Err(fail("error")),
+            ["= "] if out.status.success() => Ok(true),
+            ["* "] | ["+ "] => Ok(false),
+            _ => Err(fail("gave no result")),
         }
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        ensure!(
-            stderr.contains("differences found"),
-            "rclone {check} {}: {}",
-            out.status,
-            last_line(&out.stderr)
-        );
-        Ok(false)
     }
 
     pub fn download(&self, rel: &str, local: &Path) -> Result<()> {
@@ -288,6 +307,20 @@ mod tests {
             ..s
         };
         assert!(broken.verify(&f, "a.pdf").is_err());
+    }
+
+    #[test]
+    fn verify_reports_read_errors_not_mismatch() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let s = store(&d.path().join("remote"), false);
+        let f = d.path().join("a.pdf");
+        fs::write(&f, "x").unwrap();
+        s.upload(&f, "Docs/a.pdf").unwrap();
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o000)).unwrap();
+        let r = s.verify(&f, "Docs/a.pdf");
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(r.is_err(), "{r:?}");
     }
 
     #[test]

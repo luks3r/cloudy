@@ -218,3 +218,82 @@ fn obscure(pw: &str) -> Result<String> {
     ensure!(out.status.success(), "rclone obscure failed");
     Ok(String::from_utf8(out.stdout)?.trim().to_string())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::remote::Profile;
+    use std::fs;
+
+    /// Real rclone against a `:local:` connection-string remote (no rclone.conf).
+    fn store(root: &Path, encrypt: bool) -> Store {
+        let cfg = ArchiveConfig {
+            remote: "x".into(),
+            path: root.to_str().unwrap().into(),
+            encrypt,
+            password_command: Some("echo test-password".into()),
+            sources: vec![],
+            min_age_days: 0,
+            partial_suffixes: vec![],
+        };
+        let remote = RcloneRemote {
+            name: ":local",
+            profile: Profile::Gdrive,
+        };
+        Store::open(&cfg, &remote).unwrap()
+    }
+
+    fn check_verify(encrypt: bool) {
+        let d = tempfile::tempdir().unwrap();
+        let s = store(&d.path().join("remote"), encrypt);
+        let write = |name: &str, body: &str| {
+            let p = d.path().join(name);
+            fs::write(&p, body).unwrap();
+            p
+        };
+        s.upload(&write("a.pdf", "same"), "Docs/a.pdf").unwrap();
+
+        // Different basename, same content: matches.
+        assert!(s.verify(&write("b.pdf", "same"), "Docs/a.pdf").unwrap());
+        // Same size, different content: mismatch.
+        assert!(!s.verify(&write("c.pdf", "samf"), "Docs/a.pdf").unwrap());
+        // Missing file, missing dir: not verified, not an error.
+        assert!(!s.verify(&d.path().join("b.pdf"), "Docs/gone.pdf").unwrap());
+        assert!(!s.verify(&d.path().join("b.pdf"), "Nope/gone.pdf").unwrap());
+    }
+
+    #[test]
+    fn verify_plaintext() {
+        check_verify(false);
+    }
+
+    #[test]
+    fn verify_encrypted() {
+        check_verify(true);
+    }
+
+    #[test]
+    fn verify_reports_execution_errors() {
+        let d = tempfile::tempdir().unwrap();
+        let s = store(&d.path().join("remote"), false);
+        let f = d.path().join("a.pdf");
+        fs::write(&f, "x").unwrap();
+        // Unknown backend: rclone cannot run the check at all.
+        let broken = Store {
+            root: ":nosuchbackend:/x/".into(),
+            ..s
+        };
+        assert!(broken.verify(&f, "a.pdf").is_err());
+    }
+
+    #[test]
+    fn identify_detects_wrong_password() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("remote");
+        let id = store(&root, true).identify(true).unwrap().unwrap();
+        assert_eq!(store(&root, true).identify(false).unwrap(), Some(id));
+        let mut wrong = store(&root, true);
+        wrong.crypt_password = Some(obscure("other").unwrap());
+        assert!(wrong.identify(false).is_err());
+    }
+}

@@ -1,8 +1,9 @@
 //! Archive: move settled top-level files from source dirs (e.g. ~/Downloads)
 //! into the store as `<Category>/<YYYY-MM>/<name>`.
 //! Invariant: a local file goes to the OS trash only after its remote copy
-//! verifies, the file is unchanged since planning (fingerprint), and its
-//! manifest entry is synced to disk (ADR-0006).
+//! verifies, the planned file version is claimed (atomic rename + identity
+//! check, so a replacement is never trashed), and its manifest entry is
+//! synced to disk (ADR-0006).
 //! `plan` never mutates; `run` executes a fresh plan.
 
 use std::{
@@ -60,10 +61,80 @@ impl Fingerprint {
     }
 }
 
+impl Fingerprint {
+    /// Same inode and content state; ctime is ignored because rename bumps it.
+    fn same_version(&self, other: &Self) -> bool {
+        (self.dev, self.ino, self.size, self.mtime)
+            == (other.dev, other.ino, other.size, other.mtime)
+    }
+}
+
 impl Item {
     /// Path still holds the exact file version that was planned and hashed.
     fn unchanged(&self) -> bool {
         fs::symlink_metadata(&self.src).is_ok_and(|m| Some(Fingerprint::of(&m)) == self.fp)
+    }
+
+    /// Take the planned file version away from `src`: atomic rename into a
+    /// private dir on the same filesystem, then identity check. Whatever was
+    /// moved is put back if it is not the planned version. `None` = changed.
+    fn claim(&self) -> Result<Option<Claimed>> {
+        let fp = self.fp.context("no fingerprint")?;
+        let (Some(parent), Some(name)) = (self.src.parent(), self.src.file_name()) else {
+            bail!("bad path");
+        };
+        let dir = parent.join(format!(".cloudy-claim-{}", std::process::id()));
+        fs::create_dir_all(&dir).context("create claim dir")?;
+        let claimed = Claimed {
+            path: dir.join(name),
+            dir,
+        };
+        if let Err(e) = fs::rename(&self.src, &claimed.path) {
+            let _ = fs::remove_dir(&claimed.dir);
+            return Err(e).context("claim");
+        }
+        let now = Fingerprint::of(&fs::symlink_metadata(&claimed.path)?);
+        if now.same_version(&fp) {
+            return Ok(Some(claimed));
+        }
+        claimed.restore(&self.src)?;
+        Ok(None)
+    }
+}
+
+/// A file moved out of its source path by `Item::claim`.
+struct Claimed {
+    dir: PathBuf,
+    path: PathBuf,
+}
+
+impl Claimed {
+    /// Put back at `src` without replacing anything that appeared there.
+    fn restore(self, src: &Path) -> Result<()> {
+        fs::hard_link(&self.path, src).with_context(|| {
+            format!(
+                "{} reappeared; claimed file left at {}",
+                src.display(),
+                self.path.display()
+            )
+        })?;
+        fs::remove_file(&self.path)?;
+        let _ = fs::remove_dir(&self.dir);
+        Ok(())
+    }
+
+    /// Trash the claimed file; on failure put it back at `src`.
+    fn trash_or_restore(self, src: &Path) -> Result<()> {
+        match trash(&self.path) {
+            Ok(()) => {
+                let _ = fs::remove_dir(&self.dir);
+                Ok(())
+            }
+            Err(e) => {
+                self.restore(src)?;
+                Err(e)
+            }
+        }
     }
 }
 
@@ -254,11 +325,19 @@ pub fn run(cfg: &Config) -> Result<Run> {
 
     // Record + trash, unless the file changed since it was planned and hashed.
     let mut commit = |item: &Item, dest: &str, sha256: &str, dedup: bool, t: &mut Tally| {
-        if !item.unchanged() {
-            t.failed += 1;
-            t.error(&item.src, "changed since plan; kept local");
-            return anyhow::Ok(false);
-        }
+        let claimed = match item.claim() {
+            Ok(Some(c)) => c,
+            Ok(_) => {
+                t.failed += 1;
+                t.error(&item.src, "changed since plan; kept local");
+                return anyhow::Ok(false);
+            }
+            Err(e) => {
+                t.failed += 1;
+                t.error(&item.src, format!("{e:#}"));
+                return anyhow::Ok(false);
+            }
+        };
         let e = Entry {
             archived_at: state::now(),
             host: host.clone(),
@@ -268,11 +347,14 @@ pub fn run(cfg: &Config) -> Result<Run> {
             size: item.size,
             dedup,
         };
-        Manifest::append_local(&local, &e)?;
+        if let Err(err) = Manifest::append_local(&local, &e) {
+            claimed.restore(&item.src)?;
+            return Err(err);
+        }
         known.insert(e);
-        match trash(&item.src) {
+        match claimed.trash_or_restore(&item.src) {
             Ok(()) => t.freed += item.size,
-            // Stays local; next run sees it as a duplicate and retries.
+            // Back at src; next run sees it as a duplicate and retries.
             Err(err) => t.error(&item.src, format!("trash: {err:#}")),
         }
         anyhow::Ok(true)
@@ -594,6 +676,67 @@ mod tests {
         assert!(items[0].unchanged());
         fs::write(&f, "v2").unwrap();
         assert!(!items[0].unchanged());
+    }
+
+    fn planned(d: &Path, name: &str, body: &str) -> Item {
+        fs::write(d.join(name), body).unwrap();
+        plan(&cfg(d, 0), &Manifest::default(), state::now())
+            .unwrap()
+            .into_iter()
+            .find(|i| i.src.ends_with(name))
+            .unwrap()
+    }
+
+    fn no_claim_dirs(d: &Path) -> bool {
+        fs::read_dir(d).unwrap().all(|e| {
+            !e.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".cloudy-claim")
+        })
+    }
+
+    #[test]
+    fn claim_takes_planned_version() {
+        let d = tempfile::tempdir().unwrap();
+        let item = planned(d.path(), "a.pdf", "v1");
+        let c = item.claim().unwrap().expect("unchanged file is claimed");
+        assert!(!item.src.exists());
+        assert_eq!(fs::read_to_string(&c.path).unwrap(), "v1");
+        c.restore(&item.src).unwrap();
+        assert_eq!(fs::read_to_string(&item.src).unwrap(), "v1");
+        assert!(no_claim_dirs(d.path()));
+    }
+
+    #[test]
+    fn claim_refuses_modified_file_and_puts_it_back() {
+        let d = tempfile::tempdir().unwrap();
+        let item = planned(d.path(), "a.pdf", "v1");
+        fs::write(&item.src, "v2 longer").unwrap(); // in-place write: same inode
+        assert!(item.claim().unwrap().is_none());
+        assert_eq!(fs::read_to_string(&item.src).unwrap(), "v2 longer");
+        assert!(no_claim_dirs(d.path()));
+    }
+
+    #[test]
+    fn claim_refuses_replacement_and_leaves_it() {
+        let d = tempfile::tempdir().unwrap();
+        let item = planned(d.path(), "a.pdf", "v1");
+        fs::remove_file(&item.src).unwrap();
+        fs::write(&item.src, "v1").unwrap(); // new inode, same bytes
+        assert!(item.claim().unwrap().is_none());
+        assert_eq!(fs::read_to_string(&item.src).unwrap(), "v1");
+        assert!(no_claim_dirs(d.path()));
+    }
+
+    #[test]
+    fn restore_never_clobbers_new_file() {
+        let d = tempfile::tempdir().unwrap();
+        let item = planned(d.path(), "a.pdf", "v1");
+        let c = item.claim().unwrap().unwrap();
+        fs::write(&item.src, "new").unwrap();
+        assert!(c.restore(&item.src).is_err());
+        assert_eq!(fs::read_to_string(&item.src).unwrap(), "new");
     }
 
     #[test]

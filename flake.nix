@@ -31,6 +31,8 @@
           };
           cargoLock.lockFile = ./Cargo.lock;
           nativeBuildInputs = [ pkgs.makeWrapper ];
+          # store tests drive real rclone against `:local:` remotes.
+          nativeCheckInputs = [ pkgs.rclone ];
           postInstall = ''
             wrapProgram $out/bin/cloudy --prefix PATH : ${
               pkgs.lib.makeBinPath [

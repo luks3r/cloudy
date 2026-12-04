@@ -10,7 +10,7 @@ systemd timer / launchd agent per job ──▶ cloudy {archive,backup} run
 archive: lock ─▶ identify (.cloudy/archive-id) ─▶ plan (age, category,
          fingerprint, sha256, dedup vs manifest)
          ─▶ rclone copyto --immutable ─▶ :crypt over gdrive:Archive
-         ─▶ cryptcheck ─▶ fingerprint unchanged ─▶ manifest append+fsync ─▶ OS trash
+         ─▶ cryptcheck ─▶ claim (rename + identity) ─▶ manifest append+fsync ─▶ OS trash
          ─▶ mirror manifest to .cloudy/manifests/<writer-id>.jsonl
 backup:  restic (--json) ─▶ rclone serve restic --stdio ─▶ gdrive:restic
 

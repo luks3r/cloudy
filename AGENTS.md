@@ -6,6 +6,7 @@ Pre-alpha, single user. Results over polish.
 ## Map
 - `src/` — single crate. Module docs live in `//!` headers; read them before editing a module.
 - `nix/module.nix` — HM module (`services.cloudy`). `flake.nix` — package, module, devShell.
+- `macos/CloudyRunner/` — TCC runner app (ADR-0008). Build/grant: `docs/macos-runner.md`.
 - `examples/config.toml` — reference config; keep in sync with `src/config.rs`.
 - `docs/architecture.md` — current state. `docs/decisions/index.md` — ADR list. `docs/vision.md` — long-term goals.
 

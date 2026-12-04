@@ -9,3 +9,4 @@
 | [0005](0005-json-state.md) | JSON state file until a catalog is needed | accepted |
 | [0006](0006-encrypted-archive.md) | Archive: encrypted rclone files, manifest as truth, trash after verify | accepted |
 | [0007](0007-cli-first-no-daemon.md) | CLI first, no daemon yet | accepted |
+| [0008](0008-macos-tcc-runner.md) | macOS TCC runner app spawns cloudy | accepted |

@@ -1,0 +1,151 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		C10D00000000000000000001 /* main.c in Sources */ = {isa = PBXBuildFile; fileRef = C10D00000000000000000002 /* main.c */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		C10D00000000000000000002 /* main.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = main.c; sourceTree = "<group>"; };
+		C10D00000000000000000003 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		C10D00000000000000000004 /* CloudyRunner.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = CloudyRunner.app; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		C10D00000000000000000005 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		C10D00000000000000000006 = {
+			isa = PBXGroup;
+			children = (
+				C10D00000000000000000002 /* main.c */,
+				C10D00000000000000000003 /* Info.plist */,
+				C10D00000000000000000007 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		C10D00000000000000000007 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				C10D00000000000000000004 /* CloudyRunner.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		C10D00000000000000000008 /* CloudyRunner */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = C10D00000000000000000009 /* Build configuration list for PBXNativeTarget "CloudyRunner" */;
+			buildPhases = (
+				C10D0000000000000000000A /* Sources */,
+				C10D00000000000000000005 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = CloudyRunner;
+			productName = CloudyRunner;
+			productReference = C10D00000000000000000004 /* CloudyRunner.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		C10D0000000000000000000B /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastUpgradeCheck = 2720;
+			};
+			buildConfigurationList = C10D0000000000000000000C /* Build configuration list for PBXProject "CloudyRunner" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = C10D00000000000000000006;
+			productRefGroup = C10D00000000000000000007 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				C10D00000000000000000008 /* CloudyRunner */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXSourcesBuildPhase section */
+		C10D0000000000000000000A /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				C10D00000000000000000001 /* main.c in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		C10D0000000000000000000D /* Release (project) */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_ENABLE_MODULES = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				MACOSX_DEPLOYMENT_TARGET = 27.0;
+				SDKROOT = macosx;
+			};
+			name = Release;
+		};
+		C10D0000000000000000000E /* Release (target) */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_IDENTITY = "Apple Development";
+				CODE_SIGN_STYLE = Manual;
+				COMBINE_HIDPI_IMAGES = YES;
+				ENABLE_HARDENED_RUNTIME = YES;
+				INFOPLIST_FILE = Info.plist;
+				PRODUCT_BUNDLE_IDENTIFIER = io.github.luks3r.cloudy.runner;
+				PRODUCT_NAME = CloudyRunner;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		C10D00000000000000000009 /* Build configuration list for PBXNativeTarget "CloudyRunner" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				C10D0000000000000000000E /* Release (target) */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		C10D0000000000000000000C /* Build configuration list for PBXProject "CloudyRunner" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				C10D0000000000000000000D /* Release (project) */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = C10D0000000000000000000B /* Project object */;
+}

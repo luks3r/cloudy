@@ -1,6 +1,7 @@
 # Home Manager module: writes ~/.config/cloudy/config.toml and schedules
 # `cloudy <job> run` per configured job (systemd user timer on Linux,
-# launchd agent on macOS). Settings schema: examples/config.toml. ADR-0003.
+# launchd agent on macOS, optionally via CloudyRunner.app for TCC: ADR-0008).
+# Settings schema: examples/config.toml. ADR-0003.
 { self }:
 {
   config,
@@ -36,7 +37,7 @@ let
             type = lib.types.bool;
             default = cfg.settings ? ${job};
             defaultText = lib.literalExpression "settings ? ${job}";
-            description = "Run on a timer. macOS: needs TCC access to the source folders (Downloads, Documents).";
+            description = "Run on a timer. macOS: TCC-protected sources (Downloads, Documents) need `macosRunner`.";
           };
           onCalendar = lib.mkOption {
             type = lib.types.str;
@@ -78,6 +79,11 @@ let
     };
   }) enabledJobs;
 
+  # Runner spawns cloudy as a child, so TCC checks the app's stable identity.
+  launchdProgram =
+    lib.optional (cfg.macosRunner != null) "${cfg.macosRunner}/Contents/MacOS/CloudyRunner"
+    ++ [ exe ];
+
   logFile = job: "${config.home.homeDirectory}/Library/Logs/cloudy-${job}.log";
 in
 {
@@ -97,6 +103,17 @@ in
     };
 
     schedule = lib.mapAttrs scheduleOption jobDefaults;
+
+    macosRunner = lib.mkOption {
+      type = lib.types.nullOr (lib.types.strMatching "/.*\\.app");
+      default = null;
+      example = lib.literalExpression ''"''${config.home.homeDirectory}/Applications/CloudyRunner.app"'';
+      description = ''
+        macOS: absolute path to the installed CloudyRunner.app (`macos/CloudyRunner/install.sh`).
+        launchd agents run cloudy through it so one TCC grant survives Nix updates.
+        A string, not a Nix path: the app must stay outside the store.
+      '';
+    };
   };
 
   config = lib.mkIf cfg.enable (
@@ -117,8 +134,7 @@ in
           value = {
             enable = true;
             config = {
-              ProgramArguments = [
-                exe
+              ProgramArguments = launchdProgram ++ [
                 job
                 "run"
               ];

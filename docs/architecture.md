@@ -6,6 +6,7 @@ Current state only. Decisions: `decisions/index.md`.
 ```
 HM module ──generates──▶ ~/.config/cloudy/config.toml
 systemd timer / launchd agent per job ──▶ cloudy {archive,backup} run
+  macOS: launchd ──▶ ~/Applications/CloudyRunner.app ──spawn──▶ cloudy   (TCC identity, ADR-0008)
 
 archive: scan sources ─▶ plan (age, category, sha256, dedup vs manifest)
          ─▶ rclone copyto --immutable ─▶ :crypt over gdrive:Archive
@@ -34,6 +35,7 @@ state: ~/.local/state/cloudy/{state.json, archive-manifest.jsonl}
 
 ## External
 - `restic`, `rclone` on PATH (Nix wrapper provides them).
+- macOS: `macos/CloudyRunner` (C, Xcode-built, user-installed; steps: `macos-runner.md`).
 - `rclone.conf` user-managed, mutable (OAuth refresh); holds only the base remote. Crypt is built per call.
 - Passwords from `password_command` (Keychain / secret-tool / Proton Pass CLI).
 
@@ -42,10 +44,8 @@ state: ~/.local/state/cloudy/{state.json, archive-manifest.jsonl}
 
 ## Limits
 - Archive: top-level regular files only; directories skipped. Age = max(birth time, mtime).
-- macOS: launchd agent lacks TCC access to Downloads until wrapper app exists (vision phase 3).
 
 ## Next
-- macOS TCC wrapper `.app` (Xcode, free signing).
 - Archive directories (whole-tree, settle by newest mtime).
 - Retention + `restic check` for backup.
 - Proton Drive profile tuning.

@@ -49,13 +49,14 @@ state: ~/.local/state/cloudy/{state.json, lock, writer-id, canary, archive-<id>.
 | `state_file` | `StateStore` (JSON state, job lock, writer id, journal append+fsync), clock |
 | `config_file`, `paths` | config load, host fallback (short hostname), XDG dirs |
 | `power`, `log`, `notify` | macOS keep-awake, launchd log rotation, desktop notifications |
+| `restore` | interactive restore: fzf picks, new folder in ~/Downloads, never overwrites |
 | `main` | CLI (clap), output, exit codes |
 
 ## CLI
-`archive plan|run|find|get` · `backup run` · `init` (restic repo) · `restic [--host H] <args>` · `status` · `health` · `config show`
+`archive plan|run|find|get` · `backup run|restore` · `init` (restic repo) · `restic [--host H] <args>` · `status` · `health` · `config show`
 
 ## External
-- `restic`, `rclone` on PATH (Nix wrapper provides them).
+- `restic`, `rclone`, `fzf` on PATH (Nix wrapper provides them).
 - macOS: `macos/CloudyRunner` (C, Xcode-built, user-installed; steps: `macos-runner.md`).
 - `rclone.conf` user-managed, mutable (OAuth refresh); holds only the base remote. Crypt is built per call.
 - Passwords from `password_command` (Keychain / secret-tool / Proton Pass CLI).

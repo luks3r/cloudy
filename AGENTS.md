@@ -23,7 +23,7 @@ Pre-alpha, single user. Results over polish.
 - Provider quirks are data (`remote::Profile`), not new trait impls. See ADR-0001. New service kind (non-rclone, e.g. Immich) = new port + adapter, ADR-0016.
 - App stays Nix-agnostic: Nix generates config, app reads it. See ADR-0003.
 - Never delete user data or remote snapshots without explicit user request.
-- Archive invariant: local file goes to OS trash only after remote verify + manifest fsync (ADR-0006), enforced by `ports::Verified` / `ports::Recorded`; never add a public constructor for them. Archive encryption stays on by default.
+- Archive invariant: local file goes to OS trash only after remote verify + manifest fsync (ADR-0006), enforced by `ports::Verified` / `ports::Recorded`; never add a public constructor for them. Archive encryption is a per-target option, on by default for rclone targets; off only when config says so (ADR-0016).
 - Core does no IO: new outside access = new port method + adapter, not a `clippy.toml` exception.
 
 ## Docs format

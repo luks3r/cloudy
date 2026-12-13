@@ -5,6 +5,15 @@
 # Default: the short hostname, lowercased (letters, digits and - only).
 host = "laptop"
 
+# `cloudy setup` (once per machine, ADR-0014): secrets live in this Proton Pass item and are
+# copied into the Keychain / Secret Service under `keychain_service`, accounts
+# restic-password, archive-password, archive-salt. The *_command settings below read those.
+[setup]
+proton_pass_vault = "Personal"   # default
+proton_pass_item = "cloudy"
+google_account_item = "Google"   # optional: Proton Pass login shown at the Google sign-in
+keychain_service = "cloudy"
+
 [remotes.gdrive]
 rclone_remote = "gdrive"   # name in rclone.conf (run `rclone config` once)
 profile = "gdrive"          # gdrive | proton_drive
@@ -13,10 +22,9 @@ profile = "gdrive"          # gdrive | proton_drive
 remote = "gdrive"
 path = "Archive"            # folder in the remote (default)
 encrypt = true              # default; rclone crypt, Drive sees only ciphertext names/contents
-# Store the password somewhere besides this machine (e.g. Proton Pass): without it the archive is unreadable.
-# macOS: security add-generic-password -s cloudy-archive -a "$USER" -w
-password_command = "security find-generic-password -s cloudy-archive -w"
-# salt_command = "security find-generic-password -s cloudy-archive-salt -w"  # optional: crypt password2
+# Without the password (and salt) the archive is unreadable: `cloudy setup` keeps them in Proton Pass.
+password_command = "security find-generic-password -s cloudy -a archive-password -w"
+salt_command = "security find-generic-password -s cloudy -a archive-salt -w"  # optional: crypt password2
 # prefix = "Downloads"      # optional: cloudy's folder inside the archive; the rest stays yours (ADR-0013)
 sources = ["/Users/me/Downloads"]
 min_age_days = 7            # default
@@ -45,9 +53,8 @@ min_age_days = 30
 [backup]
 remote = "gdrive"
 repo_path = "restic/{host}" # folder inside the remote; {host} gives each machine its own repository
-# macOS: security add-generic-password -s cloudy-restic -a "$USER" -w
-# Linux: secret-tool store --label=cloudy-restic service cloudy-restic
-password_command = "security find-generic-password -s cloudy-restic -w"
+# Linux: secret-tool lookup service cloudy account restic-password
+password_command = "security find-generic-password -s cloudy -a restic-password -w"
 paths = ["/Users/me/Documents", "/Users/me/Projects"]
 excludes = ["**/node_modules", "**/target", "**/.cache", "**/Library/Caches", "**/Library/CloudStorage", "**/Library/Mobile Documents"]
 exclude_files = ["/Users/me/.config/cloudy/excludes.txt"]  # read at run time; missing = warning

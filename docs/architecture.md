@@ -52,17 +52,18 @@ state: ~/.local/state/cloudy/{state.json, lock, writer-id, canary, archive-<id>.
 | `state_file` | `StateStore` (JSON state, job lock, writer id, journal append+fsync), clock |
 | `config_file`, `paths` | config load, host fallback (short hostname), XDG dirs |
 | `power`, `log`, `notify` | macOS keep-awake, launchd log rotation, desktop notifications |
+| `setup`, `secrets`, `doctor` | one-time setup (Proton Pass, OAuth client, Drive remote, keychain, repo; ADR-0014), read-only checks |
 | `restore` | interactive restore: fzf picks, new folder in ~/Downloads, never overwrites |
 | `main` | CLI (clap), output, exit codes |
 
 ## CLI
-`archive plan|run|find|get` · `backup run|restore` · `init` (restic repo) · `restic [--host H] <args>` · `mount` · `status` · `health` · `config show`
+`archive plan|run|find|get` · `backup run|restore` · `init` (restic repo) · `restic [--host H] <args>` · `mount` · `setup` · `doctor` · `status` · `health` · `config show`
 
 ## External
 - `restic`, `rclone`, `fzf` on PATH (Nix wrapper provides them).
 - macOS: `macos/CloudyRunner` (C, Xcode-built, user-installed; steps: `macos-runner.md`).
-- `rclone.conf` user-managed, mutable (OAuth refresh); holds only the base remote. Crypt is built per call.
-- Passwords from `password_command` (Keychain / secret-tool / Proton Pass CLI).
+- `rclone.conf` mutable (OAuth refresh), mode 0600; holds only the base remote (made by `cloudy setup` or by hand). Crypt is built per call.
+- Secrets: Proton Pass item (source) ─`setup`─▶ Keychain / Secret Service ◀─ `*_command` at run time.
 
 ## Outcomes
 `success` · `partial` (some files failed / restic exit 3) · `quota_exhausted` (Drive 750 GB/day) · `skipped` (provider refused uploads in the last 24 h, or ledger says quota spent) · `failed`.

@@ -9,6 +9,7 @@ Pre-alpha, single user. Results over polish.
 - `macos/CloudyRunner/` — TCC runner app (ADR-0008). Build/grant: `docs/macos-runner.md`.
 - `examples/config.toml` — reference config; keep in sync with `crates/core/src/config.rs`.
 - `docs/architecture.md` — current state. `docs/decisions/index.md` — ADR list. `docs/vision.md` — long-term goals.
+- `README.md` — user guide. `docs/recovery.md` — data back with plain rclone/restic; update when layout or secrets change.
 
 ## Commands
 - `nix develop` — toolchain + restic + rclone.

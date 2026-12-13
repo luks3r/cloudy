@@ -1,0 +1,852 @@
+//! Archive use cases (ADR-0006): move settled top-level files from source
+//! dirs into the store as `<Category>/<YYYY-MM>/<name>`.
+//!
+//! Invariant: a local file reaches the OS trash only after its remote copy
+//! compared equal, the planned version was claimed and its manifest entry
+//! was synced. The order is enforced by types (`ports::Verified`,
+//! `ports::Recorded`), not by convention. `plan` never mutates; `run`
+//! executes a fresh plan.
+
+use std::{
+    collections::{HashMap, HashSet},
+    fmt,
+    path::{Path, PathBuf},
+};
+
+use serde::Serialize;
+
+use crate::{
+    category,
+    config::ArchiveConfig,
+    error::{Error, IoContext},
+    manifest::{Entry, Manifest},
+    ports::{
+        ArchiveStore, Clock, Comparison, EntryKind, Fingerprint, LocalFiles, Recorded, Scanned,
+        StateStore, StoreError, Verified,
+    },
+    rules::{self, Decision},
+    state::{Job, Outcome, Run},
+    types::{ArchiveId, ArchivePath, DAY_SECS, Host, Sha256},
+};
+
+/// Folder prefix of in-flight claims. A leftover one means an interrupted
+/// run; its file is intact inside and never deleted automatically.
+pub const CLAIM_DIR_PREFIX: &str = ".cloudy-claim-";
+
+#[derive(Debug, Serialize)]
+pub struct Item {
+    pub src: PathBuf,
+    pub size: u64,
+    #[serde(flatten)]
+    pub action: Action,
+    /// Identity at scan time; `None` unless the item is acted on.
+    #[serde(skip)]
+    fingerprint: Option<Fingerprint>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum Action {
+    Archive {
+        dest: ArchivePath,
+        sha256: Sha256,
+    },
+    /// Content already archived (or planned) at `dest`; only trash locally.
+    Dedup {
+        dest: ArchivePath,
+        sha256: Sha256,
+    },
+    Skip {
+        reason: String,
+    },
+    /// Left by an interrupted claim: move its file back by hand.
+    Orphan,
+}
+
+/// Plan every source directory. Reads and hashes, changes nothing.
+pub fn plan<L: LocalFiles>(
+    cfg: &ArchiveConfig,
+    files: &L,
+    known: &Manifest,
+    now: u64,
+) -> Result<Vec<Item>, Error> {
+    let mut planner = Planner {
+        cfg,
+        files,
+        known,
+        now,
+        planned_sha: HashMap::new(),
+        planned_dest: HashSet::new(),
+    };
+    let mut items = Vec::new();
+    for dir in cfg.sources.iter() {
+        let mut entries = files.scan(dir).ctx(|| format!("read {}", dir.display()))?;
+        entries.sort_by(|a, b| a.path.cmp(&b.path));
+        for e in entries {
+            items.extend(planner.entry(e)?);
+        }
+    }
+    Ok(items)
+}
+
+struct Planner<'a, L> {
+    cfg: &'a ArchiveConfig,
+    files: &'a L,
+    known: &'a Manifest,
+    now: u64,
+    planned_sha: HashMap<Sha256, ArchivePath>,
+    planned_dest: HashSet<ArchivePath>,
+}
+
+impl<L: LocalFiles> Planner<'_, L> {
+    fn entry(&mut self, e: Scanned) -> Result<Option<Item>, Error> {
+        let item = |action| {
+            Some(Item {
+                src: e.path.clone(),
+                size: e.size,
+                action,
+                fingerprint: None,
+            })
+        };
+        let skip = |reason: &str| {
+            item(Action::Skip {
+                reason: reason.into(),
+            })
+        };
+        let Some(name) = e.name.as_deref() else {
+            return Ok(skip("non-UTF-8 name"));
+        };
+        if name.starts_with(CLAIM_DIR_PREFIX) {
+            return Ok(item(Action::Orphan));
+        }
+        if name.starts_with('.') {
+            return Ok(None);
+        }
+        let decision = rules::decide(&self.cfg.rules, self.cfg.min_age_days, name, |rel| {
+            self.files.contains(&e.path, rel)
+        });
+        let min_age = match decision {
+            Decision::Skip(reason) => return Ok(skip(&reason)),
+            Decision::Archive { min_age } => min_age,
+        };
+        match e.kind {
+            EntryKind::Dir => return Ok(skip("directory (not supported yet)")),
+            EntryKind::Other => return Ok(skip("not a regular file")),
+            EntryKind::File => {}
+        }
+        if e.size == 0 {
+            return Ok(skip("empty file"));
+        }
+        if self
+            .cfg
+            .partial_suffixes
+            .iter()
+            .any(|s| name.ends_with(s.as_str()))
+        {
+            return Ok(skip("download in progress"));
+        }
+        let settled = e.born.map_or(e.modified, |b| b.max(e.modified));
+        let age = self.now.saturating_sub(settled);
+        if age < min_age.secs() {
+            return Ok(skip(&format!("too new ({}d < {min_age})", age / DAY_SECS)));
+        }
+
+        let sha256 = self
+            .files
+            .sha256(&e.path)
+            .ctx(|| format!("hash {}", e.path.display()))?;
+        let existing = self
+            .known
+            .dest_of(&sha256)
+            .or_else(|| self.planned_sha.get(&sha256))
+            .cloned();
+        let action = match existing {
+            Some(dest) => Action::Dedup { dest, sha256 },
+            None => {
+                let month = category::year_month(e.born.unwrap_or(e.modified));
+                let base = [category::category(name), month.as_str()];
+                let mut dest = ArchivePath::from_segments(base.into_iter().chain([name]))?;
+                // Same path, different content: keep the name, add a hash dir.
+                if self.planned_dest.contains(&dest) || self.known.sha_at(&dest).is_some() {
+                    let short = sha256.short();
+                    dest =
+                        ArchivePath::from_segments(base.into_iter().chain([short.as_str(), name]))?;
+                }
+                self.planned_sha.insert(sha256, dest.clone());
+                self.planned_dest.insert(dest.clone());
+                Action::Archive { dest, sha256 }
+            }
+        };
+        Ok(Some(Item {
+            src: e.path,
+            size: e.size,
+            action,
+            fingerprint: Some(e.fingerprint),
+        }))
+    }
+}
+
+pub struct Opened {
+    /// `None` while the archive is uninitialized.
+    pub id: Option<ArchiveId>,
+    /// All machines' entries for this archive.
+    pub manifest: Manifest,
+}
+
+/// Identify the archive and load its manifests (local journal + every
+/// machine's mirror). `create` initializes an empty archive.
+pub fn open<S: ArchiveStore, St: StateStore>(
+    store: &S,
+    state: &St,
+    create: bool,
+) -> Result<Opened, Error> {
+    let Some(id) = store.identify(create)? else {
+        return Ok(Opened {
+            id: None,
+            manifest: Manifest::default(),
+        });
+    };
+    let local = state.journal(&id).ctx(|| "read local manifest".into())?;
+    let mirrors = store.mirrors()?;
+    let manifest = Manifest::from_documents(
+        std::iter::once(local.as_str()).chain(mirrors.iter().map(String::as_str)),
+    );
+    Ok(Opened {
+        id: Some(id),
+        manifest,
+    })
+}
+
+/// The ports `run` drives.
+pub struct Ports<'a, S, L, St, C> {
+    pub store: &'a S,
+    pub files: &'a L,
+    pub state: &'a St,
+    pub clock: &'a C,
+}
+
+/// A finished run plus every per-file error, for the CLI to print.
+#[derive(Debug)]
+pub struct Report {
+    pub run: Run,
+    pub errors: Vec<String>,
+}
+
+#[derive(Default)]
+struct Tally {
+    archived: u64,
+    deduped: u64,
+    failed: u64,
+    uploaded: u64,
+    freed: u64,
+    errors: Vec<String>,
+}
+
+impl Tally {
+    fn error(&mut self, src: &Path, e: impl fmt::Display) {
+        self.errors.push(format!("{}: {e}", src.display()));
+    }
+
+    fn fail(&mut self, src: &Path, e: impl fmt::Display) {
+        self.failed += 1;
+        self.error(src, e);
+    }
+}
+
+pub fn run<S, L, St, C>(
+    cfg: &ArchiveConfig,
+    host: &Host,
+    p: &Ports<'_, S, L, St, C>,
+) -> Result<Report, Error>
+where
+    S: ArchiveStore,
+    L: LocalFiles,
+    St: StateStore,
+    C: Clock,
+{
+    let guard = p.state.lock().ctx(|| "acquire job lock".into())?;
+    let mut st = p.state.load(&guard).ctx(|| "load state".into())?;
+    let started = p.clock.now();
+    let remote = &cfg.remote;
+
+    if let Some(msg) = st.quota_check(remote, started) {
+        let run = Run::skipped(Job::Archive, remote, started, msg);
+        st.push(run.clone());
+        p.state.save(&guard, &st).ctx(|| "save state".into())?;
+        return Ok(Report {
+            run,
+            errors: Vec::new(),
+        });
+    }
+
+    let Opened {
+        id,
+        manifest: mut known,
+    } = open(p.store, p.state, true)?;
+    let id = id.ok_or_else(|| Error::Other("archive not initialized".into()))?;
+    let writer = p.state.writer_id().ctx(|| "read writer id".into())?;
+    let items = plan(cfg, p.files, &known, started)?;
+    let mut t = Tally::default();
+    let mut quota_hit = false;
+    let mut have: HashSet<ArchivePath> = known.entries().iter().map(|e| e.dest.clone()).collect();
+    let mut commit = Committer {
+        files: p.files,
+        state: p.state,
+        guard: &guard,
+        id: &id,
+        host,
+        clock: p.clock,
+    };
+
+    let orphans = items.iter().filter(|i| i.action == Action::Orphan).count();
+    for item in items.iter().filter(|i| i.action == Action::Orphan) {
+        t.error(
+            &item.src,
+            "interrupted claim: its file is inside; move it back or delete it",
+        );
+    }
+
+    // Originals first: a duplicate is trashed only once its content is safe remotely.
+    for item in &items {
+        let (Action::Archive { dest, sha256 }, Some(fp)) = (&item.action, item.fingerprint) else {
+            continue;
+        };
+        if !p.files.unchanged(&item.src, &fp) {
+            t.error(&item.src, "changed since plan; skipped");
+            continue;
+        }
+        match p.store.upload(&item.src, dest) {
+            Ok(()) => {}
+            Err(StoreError::QuotaExhausted(msg)) => {
+                quota_hit = true;
+                t.error(&item.src, msg);
+                break;
+            }
+            // Keep going: an identical copy from an interrupted run still verifies.
+            Err(e @ (StoreError::WrongKey(_) | StoreError::Failed(_))) => t.error(&item.src, e),
+        }
+        match verify(p.store, &item.src, fp, dest, *sha256) {
+            Ok(Some(proof)) => {
+                // Uploaded bytes count toward the quota even if the commit refuses.
+                t.uploaded += item.size;
+                have.insert(dest.clone());
+                if commit.commit(proof, dest, item.size, false, &mut known, &mut t)? {
+                    t.archived += 1;
+                }
+            }
+            Ok(None) => t.fail(&item.src, "remote copy does not match; kept local"),
+            Err(e) => t.fail(&item.src, format!("verify: {e}")),
+        }
+    }
+    for item in &items {
+        let (Action::Dedup { dest, sha256 }, Some(fp)) = (&item.action, item.fingerprint) else {
+            continue;
+        };
+        if !have.contains(dest) {
+            continue; // its original failed this run
+        }
+        // The manifest may be stale (remote object deleted): check the real copy.
+        match verify(p.store, &item.src, fp, dest, *sha256) {
+            Ok(Some(proof)) => {
+                if commit.commit(proof, dest, item.size, true, &mut known, &mut t)? {
+                    t.deduped += 1;
+                }
+            }
+            Ok(None) => t.fail(
+                &item.src,
+                format!("archived copy {dest} missing or differs; kept local"),
+            ),
+            Err(e) => t.fail(&item.src, format!("verify: {e}")),
+        }
+    }
+
+    let mut journal = p.state.journal(&id).ctx(|| "read local manifest".into())?;
+    if !journal.is_empty() {
+        if !journal.ends_with('\n') {
+            journal.push('\n');
+        }
+        if let Err(e) = p.store.put_mirror(&writer, &journal) {
+            t.errors.push(format!("manifest sync: {e}"));
+        }
+    }
+
+    let finished = p.clock.now();
+    let outcome = if quota_hit {
+        st.record_quota_hit(remote, finished);
+        Outcome::QuotaExhausted
+    } else if t.failed == 0 && t.errors.is_empty() {
+        Outcome::Success
+    } else if t.failed > 0 && t.archived + t.deduped == 0 {
+        Outcome::Failed
+    } else {
+        Outcome::Partial
+    };
+    let mut message = format!(
+        "archived {}, deduped {}, failed {}, freed {} bytes",
+        t.archived, t.deduped, t.failed, t.freed
+    );
+    if orphans > 0 {
+        message += &format!("; {orphans} interrupted claim(s) need a look");
+    }
+    if known.malformed() > 0 {
+        message += &format!("; {} unreadable manifest line(s)", known.malformed());
+    }
+    if let Some(last) = t.errors.last() {
+        message += &format!("; last error: {last}");
+    }
+    let run = Run {
+        job: Job::Archive,
+        started,
+        finished,
+        remote: remote.rclone_remote.clone(),
+        outcome,
+        bytes_uploaded: t.uploaded,
+        snapshot_id: None,
+        message: Some(message),
+    };
+    st.push(run.clone());
+    p.state.save(&guard, &st).ctx(|| "save state".into())?;
+    Ok(Report {
+        run,
+        errors: t.errors,
+    })
+}
+
+/// Check a planned item's archived copy: `Some` proof if it matches,
+/// `None` if it differs or is missing (or the item is not acted on).
+pub fn verify_item<S: ArchiveStore>(
+    store: &S,
+    item: &Item,
+) -> Result<Option<Verified>, StoreError> {
+    match (&item.action, item.fingerprint) {
+        (Action::Archive { dest, sha256 } | Action::Dedup { dest, sha256 }, Some(fp)) => {
+            verify(store, &item.src, fp, dest, *sha256)
+        }
+        (
+            Action::Archive { .. } | Action::Dedup { .. } | Action::Skip { .. } | Action::Orphan,
+            _,
+        ) => Ok(None),
+    }
+}
+
+/// The only place a `Verified` is made: the store says the copy matches.
+fn verify<S: ArchiveStore>(
+    store: &S,
+    src: &Path,
+    fingerprint: Fingerprint,
+    dest: &ArchivePath,
+    sha256: Sha256,
+) -> Result<Option<Verified>, StoreError> {
+    Ok(match store.compare(src, dest)? {
+        Comparison::Match => Some(Verified::new(src.to_path_buf(), fingerprint, sha256)),
+        Comparison::Differ | Comparison::Missing => None,
+    })
+}
+
+struct Committer<'a, L, St: StateStore, C> {
+    files: &'a L,
+    state: &'a St,
+    guard: &'a St::Guard,
+    id: &'a ArchiveId,
+    host: &'a Host,
+    clock: &'a C,
+}
+
+impl<L: LocalFiles, St: StateStore, C: Clock> Committer<'_, L, St, C> {
+    /// Claim, journal, trash. `Ok(false)` = kept local (counted as failed);
+    /// `Err` = the journal could not be written (file restored, run stops).
+    fn commit(
+        &mut self,
+        proof: Verified,
+        dest: &ArchivePath,
+        size: u64,
+        dedup: bool,
+        known: &mut Manifest,
+        t: &mut Tally,
+    ) -> Result<bool, Error> {
+        let src = proof.src().to_path_buf();
+        let claim = match self.files.claim(&proof) {
+            Ok(Some(c)) => c,
+            Ok(None) => {
+                t.fail(&src, "changed since plan; kept local");
+                return Ok(false);
+            }
+            Err(e) => {
+                t.fail(&src, format!("claim: {e}"));
+                return Ok(false);
+            }
+        };
+        let entry = Entry {
+            archived_at: self.clock.now(),
+            host: self.host.to_string(),
+            source: src.clone(),
+            dest: dest.clone(),
+            sha256: *proof.sha256(),
+            size,
+            dedup,
+        };
+        if let Err(source) = self.state.append_journal(self.guard, self.id, &entry) {
+            self.files
+                .restore(claim, &src)
+                .ctx(|| format!("restore {} after journal failure", src.display()))?;
+            return Err(Error::Io {
+                context: "append local manifest".into(),
+                source,
+            });
+        }
+        known.insert(entry);
+        match self.files.trash(Recorded::new(claim, src.clone())) {
+            Ok(()) => t.freed += size,
+            // Back at src; the next run sees a duplicate and retries.
+            Err(e) => t.error(&src, format!("trash: {e}")),
+        }
+        Ok(true)
+    }
+}
+
+/// Download `dest` into `to_dir`, checked against the manifest hash; never
+/// replaces an existing file.
+pub fn get<S: ArchiveStore, L: LocalFiles>(
+    store: &S,
+    files: &L,
+    known: &Manifest,
+    dest: &ArchivePath,
+    to_dir: &Path,
+) -> Result<PathBuf, Error> {
+    let expected = *known.sha_at(dest).ok_or_else(|| {
+        Error::Other(format!(
+            "`{dest}` not in manifest; use `cloudy archive find`"
+        ))
+    })?;
+    files.receive(to_dir, dest.file_name(), &mut |tmp| {
+        store.download(dest, tmp)?;
+        let got = files.sha256(tmp).ctx(|| "hash download".into())?;
+        if got == expected {
+            Ok(())
+        } else {
+            Err(Error::Other(format!(
+                "downloaded {dest} does not match manifest hash"
+            )))
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    //! Use-case tests against in-memory ports: no rclone, no disk.
+    use std::{
+        cell::{Cell, RefCell},
+        collections::BTreeMap,
+        io,
+    };
+
+    use super::*;
+    use crate::{
+        config::Encryption,
+        fakes::Mem,
+        remote::{Profile, Remote},
+        types::{AbsPath, Days, NonEmpty, RelPath, WriterId},
+    };
+
+    const NOW: u64 = 100 * DAY_SECS;
+
+    fn sha_of(body: &[u8]) -> Sha256 {
+        let mut b = [0u8; 32];
+        for (o, c) in b.iter_mut().zip(body) {
+            *o = *c;
+        }
+        Sha256::from_bytes(b)
+    }
+
+    #[derive(Default)]
+    struct Files {
+        files: RefCell<BTreeMap<PathBuf, Vec<u8>>>,
+        dirs: Vec<PathBuf>,
+        trashed: RefCell<Vec<PathBuf>>,
+    }
+
+    impl Files {
+        fn with(names: &[(&str, &str)]) -> Self {
+            let f = Self::default();
+            for (n, body) in names {
+                f.files
+                    .borrow_mut()
+                    .insert(PathBuf::from("/src").join(n), body.as_bytes().to_vec());
+            }
+            f
+        }
+        fn fp(size: usize) -> Fingerprint {
+            Fingerprint {
+                dev: 1,
+                ino: 1,
+                size: size as u64,
+                mtime: (0, 0),
+                ctime: (0, 0),
+            }
+        }
+    }
+
+    impl LocalFiles for Files {
+        type Claim = (PathBuf, Vec<u8>);
+        fn scan(&self, _: &Path) -> io::Result<Vec<Scanned>> {
+            let scanned = |path: &PathBuf, size: usize, kind| Scanned {
+                path: path.clone(),
+                name: path.file_name().and_then(|n| n.to_str()).map(String::from),
+                kind,
+                size: size as u64,
+                born: Some(0),
+                modified: 0,
+                fingerprint: Self::fp(size),
+            };
+            let mut v: Vec<_> = self
+                .files
+                .borrow()
+                .iter()
+                .map(|(p, b)| scanned(p, b.len(), EntryKind::File))
+                .collect();
+            v.extend(self.dirs.iter().map(|p| scanned(p, 0, EntryKind::Dir)));
+            Ok(v)
+        }
+        fn contains(&self, _: &Path, _: &RelPath) -> bool {
+            false
+        }
+        fn sha256(&self, path: &Path) -> io::Result<Sha256> {
+            self.files
+                .borrow()
+                .get(path)
+                .map(|b| sha_of(b))
+                .ok_or_else(|| io::ErrorKind::NotFound.into())
+        }
+        fn unchanged(&self, path: &Path, _: &Fingerprint) -> bool {
+            self.files.borrow().contains_key(path)
+        }
+        fn claim(&self, file: &Verified) -> io::Result<Option<Self::Claim>> {
+            Ok(self
+                .files
+                .borrow_mut()
+                .remove(file.src())
+                .map(|b| (file.src().to_path_buf(), b)))
+        }
+        fn restore(&self, (path, body): Self::Claim, _: &Path) -> io::Result<()> {
+            self.files.borrow_mut().insert(path, body);
+            Ok(())
+        }
+        fn trash(&self, file: Recorded<Self::Claim>) -> io::Result<()> {
+            let ((path, _), _) = file.into_parts();
+            self.trashed.borrow_mut().push(path);
+            Ok(())
+        }
+        fn receive(
+            &self,
+            _: &Path,
+            _: &str,
+            _: &mut dyn FnMut(&Path) -> Result<(), Error>,
+        ) -> Result<PathBuf, Error> {
+            Err(Error::Other("not used".into()))
+        }
+    }
+
+    struct Store<'a> {
+        files: &'a Files,
+        objects: RefCell<BTreeMap<ArchivePath, Vec<u8>>>,
+        refuse_uploads: Cell<bool>,
+        corrupt_uploads: Cell<bool>,
+    }
+
+    impl<'a> Store<'a> {
+        fn new(files: &'a Files) -> Self {
+            Self {
+                files,
+                objects: RefCell::default(),
+                refuse_uploads: Cell::new(false),
+                corrupt_uploads: Cell::new(false),
+            }
+        }
+    }
+
+    impl ArchiveStore for Store<'_> {
+        fn identify(&self, _: bool) -> Result<Option<ArchiveId>, StoreError> {
+            Ok(Some("ab12".parse().unwrap()))
+        }
+        fn upload(&self, local: &Path, dest: &ArchivePath) -> Result<(), StoreError> {
+            if self.refuse_uploads.get() {
+                return Err(StoreError::QuotaExhausted("403 upload limit".into()));
+            }
+            let mut body = self
+                .files
+                .files
+                .borrow()
+                .get(local)
+                .cloned()
+                .unwrap_or_default();
+            if self.corrupt_uploads.get() {
+                body.push(b'!');
+            }
+            self.objects.borrow_mut().insert(dest.clone(), body);
+            Ok(())
+        }
+        fn compare(&self, local: &Path, dest: &ArchivePath) -> Result<Comparison, StoreError> {
+            let objects = self.objects.borrow();
+            Ok(
+                match (objects.get(dest), self.files.files.borrow().get(local)) {
+                    (None, _) => Comparison::Missing,
+                    (Some(o), Some(l)) if o == l => Comparison::Match,
+                    (Some(_), _) => Comparison::Differ,
+                },
+            )
+        }
+        fn download(&self, _: &ArchivePath, _: &Path) -> Result<(), StoreError> {
+            Ok(())
+        }
+        fn mirrors(&self) -> Result<Vec<String>, StoreError> {
+            Ok(Vec::new())
+        }
+        fn put_mirror(&self, _: &WriterId, _: &str) -> Result<(), StoreError> {
+            Ok(())
+        }
+    }
+
+    fn cfg() -> ArchiveConfig {
+        ArchiveConfig {
+            remote: Remote {
+                key: "g".into(),
+                rclone_remote: "gdrive".into(),
+                profile: Profile::Gdrive,
+            },
+            path: "Archive".parse().unwrap(),
+            encryption: Encryption::Plain,
+            sources: NonEmpty::try_from(vec![AbsPath::try_from(PathBuf::from("/src")).unwrap()])
+                .unwrap(),
+            min_age_days: Days(7),
+            partial_suffixes: vec![".part".into()],
+            rules: Vec::new(),
+        }
+    }
+
+    fn go(files: &Files, store: &Store, state: &Mem) -> Result<Report, Error> {
+        let clock = || NOW;
+        let host = "test".parse().unwrap();
+        run(
+            &cfg(),
+            &host,
+            &Ports {
+                store,
+                files,
+                state,
+                clock: &clock,
+            },
+        )
+    }
+
+    #[test]
+    fn archives_dedups_and_trashes_after_verify() {
+        let files = Files::with(&[("a.pdf", "same"), ("b.pdf", "same"), ("c.zip.part", "x")]);
+        let (store, state) = (Store::new(&files), Mem::default());
+        let r = go(&files, &store, &state).unwrap();
+        assert_eq!(r.run.outcome, Outcome::Success, "{:?}", r.errors);
+        assert_eq!(files.trashed.borrow().len(), 2);
+        assert_eq!(store.objects.borrow().len(), 1, "duplicate uploaded once");
+        assert_eq!(state.journal.borrow().lines().count(), 2);
+        assert!(
+            files
+                .files
+                .borrow()
+                .contains_key(Path::new("/src/c.zip.part"))
+        );
+    }
+
+    #[test]
+    fn mismatch_keeps_file_and_trashes_nothing() {
+        let files = Files::with(&[("a.pdf", "v1")]);
+        let (store, state) = (Store::new(&files), Mem::default());
+        store.corrupt_uploads.set(true);
+        let r = go(&files, &store, &state).unwrap();
+        assert_eq!(r.run.outcome, Outcome::Failed);
+        assert!(files.trashed.borrow().is_empty());
+        assert!(files.files.borrow().contains_key(Path::new("/src/a.pdf")));
+        assert!(state.journal.borrow().is_empty());
+    }
+
+    #[test]
+    fn journal_failure_restores_and_stops() {
+        let files = Files::with(&[("a.pdf", "v1")]);
+        let (store, state) = (Store::new(&files), Mem::default());
+        state.fail_append.set(true);
+        assert!(go(&files, &store, &state).is_err());
+        assert!(files.trashed.borrow().is_empty());
+        assert!(
+            files.files.borrow().contains_key(Path::new("/src/a.pdf")),
+            "restored"
+        );
+    }
+
+    #[test]
+    fn refused_upload_stops_and_waits_a_day() {
+        let files = Files::with(&[("a.pdf", "v1"), ("b.pdf", "v2")]);
+        let (store, state) = (Store::new(&files), Mem::default());
+        store.refuse_uploads.set(true);
+        let r = go(&files, &store, &state).unwrap();
+        assert_eq!(r.run.outcome, Outcome::QuotaExhausted);
+        assert_eq!(r.errors.len(), 1, "stopped at the first refusal");
+        store.refuse_uploads.set(false);
+        assert_eq!(
+            go(&files, &store, &state).unwrap().run.outcome,
+            Outcome::Skipped
+        );
+    }
+
+    #[test]
+    fn orphaned_claim_is_reported() {
+        let mut files = Files::with(&[]);
+        files
+            .dirs
+            .push(PathBuf::from(format!("/src/{CLAIM_DIR_PREFIX}x1")));
+        let (store, state) = (Store::new(&files), Mem::default());
+        let r = go(&files, &store, &state).unwrap();
+        assert_eq!(r.run.outcome, Outcome::Partial);
+        assert!(r.run.message.unwrap().contains("interrupted claim"));
+    }
+
+    #[test]
+    fn plan_skips_by_rule_size_and_age() {
+        let files = Files::with(&[("app.dmg", "x"), ("empty.txt", ""), ("a.pdf", "x")]);
+        let items = plan(&cfg(), &files, &Manifest::default(), 3 * DAY_SECS).unwrap();
+        let reason = |n: &str| match &items.iter().find(|i| i.src.ends_with(n)).unwrap().action {
+            Action::Skip { reason } => reason.clone(),
+            a @ (Action::Archive { .. } | Action::Dedup { .. } | Action::Orphan) => {
+                format!("{a:?}")
+            }
+        };
+        assert_eq!(reason("app.dmg"), "rule: name *.dmg");
+        assert_eq!(reason("empty.txt"), "empty file");
+        assert_eq!(reason("a.pdf"), "too new (3d < 7d)");
+    }
+
+    #[test]
+    fn plan_disambiguates_taken_dest() {
+        let files = Files::with(&[("a.pdf", "new")]);
+        let first = plan(&cfg(), &files, &Manifest::default(), NOW).unwrap();
+        let Action::Archive { dest, .. } = &first[0].action else {
+            panic!("{first:?}")
+        };
+        let taken = Entry {
+            archived_at: 0,
+            host: "h".into(),
+            source: "/x".into(),
+            dest: dest.clone(),
+            sha256: sha_of(b"other"),
+            size: 1,
+            dedup: false,
+        };
+        let known = Manifest::from_documents([taken.to_line().as_str()]);
+        let again = plan(&cfg(), &files, &known, NOW).unwrap();
+        let Action::Archive { dest: d2, sha256 } = &again[0].action else {
+            panic!("{again:?}")
+        };
+        assert_eq!(
+            d2.as_str(),
+            dest.as_str()
+                .replace("/a.pdf", &format!("/{}/a.pdf", sha256.short()))
+        );
+    }
+}

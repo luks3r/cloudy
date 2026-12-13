@@ -1,5 +1,9 @@
-# Reference config. Mirrors src/config.rs. HM module generates the same shape from `services.cloudy.settings`.
+# Reference config. Mirrors crates/core/src/config.rs. HM module generates the same shape from `services.cloudy.settings`.
 # Both [backup] and [archive] are optional; each enables its command.
+
+# This machine's name: restic --host, {host} in repo_path, manifest entries.
+# Default: the short hostname, lowercased (letters, digits and - only).
+host = "laptop"
 
 [remotes.gdrive]
 rclone_remote = "gdrive"   # name in rclone.conf (run `rclone config` once)
@@ -16,9 +20,24 @@ sources = ["/Users/me/Downloads"]
 min_age_days = 7            # default
 # partial_suffixes = [".part", ".crdownload", ".download", ".tmp", ".partial"]  # default
 
+# Rules: checked in order, first match wins. Built-ins keep git repos (contains ".git") and
+# installers (*.dmg *.pkg *.exe *.msi *.deb *.rpm *.appimage *.iso *.apk *.ipa) local.
+# name = glob on the entry name (case-insensitive; * and ?), contains = relative path that must exist inside it.
+# action = "skip" keeps it local; "archive" archives it, optionally with its own min_age_days.
+# An "archive" rule never beats a built-in skip unless it says override_builtin = true (ADR-0011).
+[[archive.rules]]
+name = "*.torrent"
+action = "skip"
+
+[[archive.rules]]
+name = "*.pkg"
+action = "archive"
+override_builtin = true     # archive installers of this kind after all
+min_age_days = 30
+
 [backup]
 remote = "gdrive"
-repo_path = "restic"        # folder inside the remote
+repo_path = "restic/{host}" # folder inside the remote; {host} gives each machine its own repository
 # macOS: security add-generic-password -s cloudy-restic -a "$USER" -w
 # Linux: secret-tool store --label=cloudy-restic service cloudy-restic
 password_command = "security find-generic-password -s cloudy-restic -w"

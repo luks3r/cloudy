@@ -1,9 +1,18 @@
-[package]
-name = "cloudy"
-version = "0.1.0"
-edition = "2024"
+# Two crates (ADR-0010): `cloudy-core` holds the domain, ports and use
+# cases and does no IO; `cloudy` holds the adapters and the CLI. Cargo's
+# dependency graph keeps the core from reaching adapters; `clippy.toml` in
+# crates/core keeps it from doing IO itself.
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/cloudy"]
 
-[dependencies]
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.89"
+
+[workspace.dependencies]
+cloudy-core = { path = "crates/core" }
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
 gethostname = "1.1.0"
@@ -11,5 +20,24 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11.3"
 tempfile = "3.27.0"
+thiserror = "2"
 toml = "1.2.3"
 trash = "5.4.0"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+# Turn runtime surprises into build errors: no panicking shortcuts outside
+# tests (clippy.toml allows them there), no lossy casts, no `_` arm that
+# silently swallows a new enum variant.
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+wildcard_enum_match_arm = "deny"
+string_slice = "deny"
+cast_possible_truncation = "deny"
+cast_possible_wrap = "deny"
+cast_sign_loss = "deny"

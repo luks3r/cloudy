@@ -10,9 +10,7 @@ fn xdg(var: &str, fallback: &str) -> PathBuf {
 }
 
 fn home() -> PathBuf {
-    env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/"))
+    env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from)
 }
 
 pub fn config_file() -> PathBuf {

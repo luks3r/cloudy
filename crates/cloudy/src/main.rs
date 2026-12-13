@@ -1,22 +1,31 @@
-//! CLI entry. Exit codes for `run` commands: 0 success/skipped, 1 failed,
-//! 3 partial, 75 quota exhausted.
+//! CLI entry: wires the adapters into the core use cases (ADR-0010).
+//! Exit codes for `run` commands: 0 success/skipped, 1 failed, 3 partial,
+//! 75 quota exhausted.
 
-mod archive;
-mod backup;
-mod config;
-mod manifest;
+mod config_file;
+mod local;
+mod log;
 mod paths;
-mod remote;
-mod state;
-mod store;
+mod power;
+mod rclone;
+mod restic;
+mod state_file;
 
 use std::{path::PathBuf, process::ExitCode};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use cloudy_core::{
+    archive::{self, Action, Ports},
+    backup,
+    ports::{Snapshots, StateStore},
+    state::{Outcome, Run},
+    types::ArchivePath,
+};
 
-use config::Config;
-use state::{Outcome, Run, State};
+use crate::{
+    local::LocalFs, power::KeepAwake, rclone::RcloneStore, restic::Restic, state_file::JsonState,
+};
 
 #[derive(Parser)]
 #[command(version, about = "Personal backup and archive")]
@@ -76,7 +85,7 @@ enum ArchiveCmd {
     },
     /// Download an archived file (archive path as printed by `find`).
     Get {
-        dest: String,
+        dest: ArchivePath,
         /// Target directory [default: current]
         #[arg(long, default_value = ".")]
         to: PathBuf,
@@ -90,6 +99,7 @@ enum ConfigCmd {
 }
 
 fn main() -> ExitCode {
+    log::rotate_from_env();
     match real_main() {
         Ok(code) => code,
         Err(e) => {
@@ -102,22 +112,59 @@ fn main() -> ExitCode {
 fn real_main() -> Result<ExitCode> {
     let cli = Cli::parse();
     let config_path = cli.config.unwrap_or_else(paths::config_file);
-    let load = || Config::load(&config_path);
+    let load = || config_file::load(&config_path);
+    let state = JsonState::new(paths::state_dir());
+    let clock = state_file::now;
 
     match cli.cmd {
-        Cmd::Init => backup::init(&load()?)?,
+        Cmd::Init => {
+            let cfg = load()?;
+            let host = config_file::host(&cfg);
+            Restic::new(cfg.backup()?, &host).init()?;
+        }
         Cmd::Config(ConfigCmd::Show) => print!("{}", toml::to_string_pretty(&load()?)?),
-        Cmd::Backup(BackupCmd::Run { dry_run }) => return finish(&backup::run(&load()?, dry_run)?),
-        Cmd::Archive(ArchiveCmd::Run) => return finish(&archive::run(&load()?)?),
+        Cmd::Backup(BackupCmd::Run { dry_run }) => {
+            let cfg = load()?;
+            let host = config_file::host(&cfg);
+            let _awake = KeepAwake::start();
+            let b = cfg.backup()?;
+            return finish(&backup::run(
+                b,
+                &Restic::new(b, &host),
+                &state,
+                &clock,
+                dry_run,
+            )?);
+        }
+        Cmd::Archive(ArchiveCmd::Run) => {
+            let cfg = load()?;
+            let host = config_file::host(&cfg);
+            let a = cfg.archive()?;
+            let _awake = KeepAwake::start();
+            let store = RcloneStore::open(a)?;
+            let ports = Ports {
+                store: &store,
+                files: &LocalFs,
+                state: &state,
+                clock: &clock,
+            };
+            let report = archive::run(a, &host, &ports)?;
+            for e in &report.errors {
+                eprintln!("error: {e}");
+            }
+            return finish(&report.run);
+        }
         Cmd::Archive(ArchiveCmd::Plan { json }) => {
             let cfg = load()?;
-            let known = archive::open(&cfg, false)?.manifest;
-            let items = archive::plan(cfg.archive()?, &known, state::now())?;
+            let store = RcloneStore::open(cfg.archive()?)?;
+            let known = archive::open(&store, &state, false)?.manifest;
+            let items = archive::plan(cfg.archive()?, &LocalFs, &known, clock())?;
             print_plan(&items, json)?;
         }
         Cmd::Archive(ArchiveCmd::Find { query, json }) => {
-            let known = archive::open(&load()?, false)?.manifest;
-            for e in archive::find(&known, &query) {
+            let store = RcloneStore::open(load()?.archive()?)?;
+            let known = archive::open(&store, &state, false)?.manifest;
+            for e in known.find(&query) {
                 if json {
                     println!("{}", serde_json::to_string(e)?);
                 } else {
@@ -131,38 +178,14 @@ fn real_main() -> Result<ExitCode> {
             }
         }
         Cmd::Archive(ArchiveCmd::Get { dest, to }) => {
-            let o = archive::open(&load()?, false)?;
+            let store = RcloneStore::open(load()?.archive()?)?;
+            let known = archive::open(&store, &state, false)?.manifest;
             println!(
                 "{}",
-                archive::get(&o.store, &o.manifest, &dest, &to)?.display()
+                archive::get(&store, &LocalFs, &known, &dest, &to)?.display()
             );
         }
-        Cmd::Status { limit, json } => {
-            let st = State::load(&paths::state_dir())?;
-            let recent = &st.runs[st.runs.len().saturating_sub(limit)..];
-            if json {
-                recent
-                    .iter()
-                    .try_for_each(|r| serde_json::to_string(r).map(|s| println!("{s}")))?;
-            } else if recent.is_empty() {
-                println!("no runs yet");
-            } else {
-                let now = state::now();
-                for r in recent.iter().rev() {
-                    println!(
-                        "{:>6} ago  {:<8} {:<15} {:>10}  {}  {}",
-                        ago(now.saturating_sub(r.finished)),
-                        format!("{:?}", r.job),
-                        format!("{:?}", r.outcome),
-                        human_bytes(r.bytes_uploaded),
-                        r.snapshot_id
-                            .as_deref()
-                            .map_or("-", |s| &s[..s.len().min(8)]),
-                        r.message.as_deref().unwrap_or(""),
-                    );
-                }
-            }
-        }
+        Cmd::Status { limit, json } => print_status(state.peek()?.recent(limit), json)?,
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -178,9 +201,39 @@ fn finish(run: &Run) -> Result<ExitCode> {
     })
 }
 
+fn print_status(recent: &[Run], json: bool) -> Result<()> {
+    if json {
+        for r in recent {
+            println!("{}", serde_json::to_string(r)?);
+        }
+    } else if recent.is_empty() {
+        println!("no runs yet");
+    } else {
+        let now = state_file::now();
+        for r in recent.iter().rev() {
+            let snapshot: String = r
+                .snapshot_id
+                .as_deref()
+                .unwrap_or("-")
+                .chars()
+                .take(8)
+                .collect();
+            println!(
+                "{:>6} ago  {:<8} {:<15} {:>10}  {snapshot}  {}",
+                ago(now.saturating_sub(r.finished)),
+                format!("{:?}", r.job),
+                format!("{:?}", r.outcome),
+                human_bytes(r.bytes_uploaded),
+                r.message.as_deref().unwrap_or(""),
+            );
+        }
+    }
+    Ok(())
+}
+
 fn print_plan(items: &[archive::Item], json: bool) -> Result<()> {
-    use archive::Action;
-    let (mut n_arch, mut n_dup, mut n_skip, mut b_arch, mut b_dup) = (0, 0, 0, 0, 0);
+    let (mut n_arch, mut n_dup, mut n_skip, mut n_orphan, mut b_arch, mut b_dup) =
+        (0, 0, 0, 0, 0, 0);
     for i in items {
         if json {
             println!("{}", serde_json::to_string(i)?);
@@ -198,6 +251,13 @@ fn print_plan(items: &[archive::Item], json: bool) -> Result<()> {
                 n_skip += 1;
                 ("skip", reason.clone())
             }
+            Action::Orphan => {
+                n_orphan += 1;
+                (
+                    "orphan",
+                    "interrupted claim: move its file back or delete it".into(),
+                )
+            }
         };
         if !json {
             println!(
@@ -209,7 +269,7 @@ fn print_plan(items: &[archive::Item], json: bool) -> Result<()> {
     }
     if !json {
         println!(
-            "\narchive {n_arch} ({}), dedup {n_dup} ({}), skip {n_skip}; frees {}",
+            "\narchive {n_arch} ({}), dedup {n_dup} ({}), skip {n_skip}, orphan {n_orphan}; frees {}",
             human_bytes(b_arch),
             human_bytes(b_dup),
             human_bytes(b_arch + b_dup)
@@ -227,13 +287,27 @@ fn ago(secs: u64) -> String {
     }
 }
 
+/// `1234` → `1.2 KB`, in integer math (no lossy float casts).
 fn human_bytes(b: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
-    let mut v = b as f64;
-    let mut i = 0;
-    while v >= 1000.0 && i < UNITS.len() - 1 {
-        v /= 1000.0;
-        i += 1;
+    let (mut whole, mut tenths, mut unit) = (b, 0, 0);
+    while whole >= 1000 && unit + 1 < UNITS.len() {
+        tenths = (whole % 1000) / 100;
+        whole /= 1000;
+        unit += 1;
     }
-    format!("{v:.1} {}", UNITS[i])
+    format!("{whole}.{tenths} {}", UNITS.get(unit).unwrap_or(&"B"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn human_bytes_rounds_down_to_tenths() {
+        assert_eq!(human_bytes(999), "999.0 B");
+        assert_eq!(human_bytes(1234), "1.2 KB");
+        assert_eq!(human_bytes(750_000_000_000), "750.0 GB");
+        assert_eq!(human_bytes(u64::MAX), "18446744.0 TB");
+    }
 }

@@ -1,0 +1,41 @@
+# cloudy-core does no IO (ADR-0010): files, processes, environment, clock
+# and output belong to adapters in crates/cloudy, reached through `ports`.
+# Clippy reads only the nearest clippy.toml, so the test allowances repeat.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+
+disallowed-types = [
+  { path = "std::process::Command", reason = "core does no IO: run processes in an adapter" },
+  { path = "std::fs::File", reason = "core does no IO: use a port" },
+  { path = "std::fs::OpenOptions", reason = "core does no IO: use a port" },
+]
+
+disallowed-methods = [
+  { path = "std::fs::read", reason = "core does no IO: use a port" },
+  { path = "std::fs::read_to_string", reason = "core does no IO: use a port" },
+  { path = "std::fs::read_dir", reason = "core does no IO: use ports::LocalFiles" },
+  { path = "std::fs::write", reason = "core does no IO: use a port" },
+  { path = "std::fs::rename", reason = "core does no IO: use a port" },
+  { path = "std::fs::remove_file", reason = "core does no IO: use a port" },
+  { path = "std::fs::remove_dir", reason = "core does no IO: use a port" },
+  { path = "std::fs::create_dir_all", reason = "core does no IO: use a port" },
+  { path = "std::fs::metadata", reason = "core does no IO: use ports::LocalFiles" },
+  { path = "std::fs::symlink_metadata", reason = "core does no IO: use ports::LocalFiles" },
+  { path = "std::fs::hard_link", reason = "core does no IO: use a port" },
+  { path = "std::path::Path::exists", reason = "core does no IO: use ports::LocalFiles" },
+  { path = "std::path::Path::metadata", reason = "core does no IO: use ports::LocalFiles" },
+  { path = "std::path::Path::symlink_metadata", reason = "core does no IO: use ports::LocalFiles" },
+  { path = "std::path::Path::read_dir", reason = "core does no IO: use ports::LocalFiles" },
+  { path = "std::env::var", reason = "core does no IO: adapters read the environment" },
+  { path = "std::env::var_os", reason = "core does no IO: adapters read the environment" },
+  { path = "std::time::SystemTime::now", reason = "use ports::Clock" },
+]
+
+disallowed-macros = [
+  { path = "std::println", reason = "core does no IO: return data, the CLI prints" },
+  { path = "std::eprintln", reason = "core does no IO: return data, the CLI prints" },
+  { path = "std::print", reason = "core does no IO: return data, the CLI prints" },
+  { path = "std::eprint", reason = "core does no IO: return data, the CLI prints" },
+  { path = "std::dbg", reason = "debug leftover" },
+]

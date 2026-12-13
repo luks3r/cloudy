@@ -194,6 +194,55 @@ impl RcloneStore {
         }
     }
 
+    fn check_verb(&self) -> &'static str {
+        if self.remote.crypt.is_some() {
+            "cryptcheck"
+        } else {
+            "check"
+        }
+    }
+
+    /// Every local file must have an equal copy under `dest`; extra remote
+    /// files do not matter (`--one-way`). Symlinks are not followed: plan
+    /// refuses folders holding them, and the claim's tree check catches any
+    /// that appear later.
+    fn compare_folder(&self, local: &Path, dest: &ArchivePath) -> Result<Comparison, StoreError> {
+        let check = self.check_verb();
+        let out = self.rclone(
+            &[
+                check,
+                "--one-way",
+                "--combined",
+                "-",
+                utf8(local)?,
+                &self.path(dest.as_str()),
+            ],
+            None,
+        )?;
+        let report = String::from_utf8_lossy(&out.stdout);
+        let marks: Vec<&str> = report.lines().filter_map(|l| l.get(..2)).collect();
+        let fail = |what: &str| {
+            StoreError::Failed(format!(
+                "rclone {check} {what} ({}): {}",
+                out.status,
+                last_line(&stderr_text(&out))
+            ))
+        };
+        let count = |m: &str| marks.iter().filter(|&&x| x == m).count();
+        if count("! ") > 0 {
+            Err(fail("error"))
+        } else if marks.is_empty() {
+            Err(fail("gave no result"))
+        } else if count("= ") == marks.len() && out.status.success() {
+            Ok(Comparison::Match)
+        } else if count("+ ") == marks.len() {
+            Ok(Comparison::Missing)
+        } else {
+            // Some differ, or some missing (an interrupted upload).
+            Ok(Comparison::Differ)
+        }
+    }
+
     /// Whether `dir` lists nothing (or does not exist).
     fn is_empty(&self, dir: &str) -> Result<bool, StoreError> {
         let out = self.rclone(&["lsf", "--max-depth", "1", dir], None)?;
@@ -246,27 +295,32 @@ impl ArchiveStore for RcloneStore {
 
     fn upload(&self, local: &Path, dest: &ArchivePath) -> Result<(), StoreError> {
         let src = utf8(local)?;
-        self.rclone_ok(
-            &["copyto", "--immutable", src, &self.path(dest.as_str())],
-            None,
-        )
+        let to = self.path(dest.as_str());
+        if local.is_dir() {
+            // Resumable: files already there and equal are skipped.
+            self.rclone_ok(
+                &["copy", "--immutable", "--create-empty-src-dirs", src, &to],
+                None,
+            )
+        } else {
+            self.rclone_ok(&["copyto", "--immutable", src, &to], None)
+        }
     }
 
     /// Hash check; for crypt, the re-encrypted local data against the stored
     /// ciphertext. Names may differ (dedup): the check runs on a symlink
     /// named like the remote object.
     fn compare(&self, local: &Path, dest: &ArchivePath) -> Result<Comparison, StoreError> {
+        if local.is_dir() {
+            return self.compare_folder(local, dest);
+        }
         let (dir, name) = dest.split();
         let fail = |e: std::io::Error| StoreError::Failed(format!("prepare check: {e}"));
         let tmp = tempfile::tempdir().map_err(fail)?;
         let link = tmp.path().join(name);
         std::os::unix::fs::symlink(std::path::absolute(local).map_err(fail)?, &link)
             .map_err(fail)?;
-        let check = if self.remote.crypt.is_some() {
-            "cryptcheck"
-        } else {
-            "check"
-        };
+        let check = self.check_verb();
         // `--combined -`: one line per file on stdout: `= ` match, `* ` differ,
         // `+ ` missing on remote, `! ` error. Exit code and stderr summary
         // can't tell differences from errors ("0 differences found" + errors).
@@ -304,8 +358,13 @@ impl ArchiveStore for RcloneStore {
         }
     }
 
-    fn download(&self, dest: &ArchivePath, local: &Path) -> Result<(), StoreError> {
-        self.rclone_ok(&["copyto", &self.path(dest.as_str()), utf8(local)?], None)
+    fn download(&self, dest: &ArchivePath, local: &Path, folder: bool) -> Result<(), StoreError> {
+        let (from, to) = (self.path(dest.as_str()), utf8(local)?);
+        if folder {
+            self.rclone_ok(&["copy", "--create-empty-src-dirs", &from, to], None)
+        } else {
+            self.rclone_ok(&["copyto", &from, to], None)
+        }
     }
 
     fn mirrors(&self) -> Result<Vec<String>, StoreError> {
@@ -516,6 +575,46 @@ mod tests {
             wrong.identify(false),
             Err(StoreError::WrongKey(_))
         ));
+    }
+
+    fn check_folder(encrypt: bool) {
+        let d = tempfile::tempdir().unwrap();
+        let s = test_store(&d.path().join("remote"), encrypt);
+        let src = d.path().join("proj");
+        fs::create_dir_all(src.join("sub/empty")).unwrap();
+        fs::write(src.join("a.txt"), "a").unwrap();
+        fs::write(src.join("sub/b.txt"), "b").unwrap();
+        let to = dest("Folders/2026-01/proj");
+        assert_eq!(s.compare(&src, &to).unwrap(), Comparison::Missing);
+        s.upload(&src, &to).unwrap();
+        assert_eq!(s.compare(&src, &to).unwrap(), Comparison::Match);
+        // A second upload of the same tree is a no-op, not an error.
+        s.upload(&src, &to).unwrap();
+        fs::write(src.join("sub/b.txt"), "B").unwrap();
+        assert_eq!(s.compare(&src, &to).unwrap(), Comparison::Differ);
+        fs::write(src.join("sub/b.txt"), "b").unwrap();
+        fs::write(src.join("new.txt"), "n").unwrap();
+        assert_eq!(
+            s.compare(&src, &to).unwrap(),
+            Comparison::Differ,
+            "partly missing"
+        );
+
+        let out = d.path().join("out");
+        fs::remove_file(src.join("new.txt")).unwrap();
+        s.download(&to, &out, true).unwrap();
+        assert_eq!(fs::read_to_string(out.join("sub/b.txt")).unwrap(), "b");
+        assert!(out.join("sub/empty").is_dir(), "empty folders kept");
+    }
+
+    #[test]
+    fn folders_plaintext() {
+        check_folder(false);
+    }
+
+    #[test]
+    fn folders_encrypted() {
+        check_folder(true);
     }
 
     #[test]

@@ -69,9 +69,8 @@ state: ~/.local/state/cloudy/{state.json, lock, writer-id, canary, archive-<id>.
 `success` · `partial` (some files failed / restic exit 3) · `quota_exhausted` (Drive 750 GB/day) · `skipped` (provider refused uploads in the last 24 h, or ledger says quota spent) · `failed`.
 
 ## Limits
-- Archive: top-level non-empty regular files only; directories skipped. Age = max(birth time, mtime).
+- Archive: top-level non-empty regular files, and folders holding only regular files (ADR-0015). Age = max(birth time, mtime); folders: newest entry.
 
 ## Next
-- Archive directories (whole-tree, settle by newest mtime).
 - Stale-file handling for rule-skipped entries (organize-style move to a local folder, or trash; needs its own ADR) + desktop notification.
 - Proton Drive profile tuning.

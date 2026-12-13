@@ -51,6 +51,9 @@ const TABLE: &[(&str, &[&str])] = &[
     ("Torrents", &["torrent"]),
 ];
 
+/// Category of archived folders, whatever their name.
+pub const FOLDERS: &str = "Folders";
+
 pub fn category(name: &str) -> &'static str {
     let ext = Path::new(name)
         .extension()

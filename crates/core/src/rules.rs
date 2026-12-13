@@ -22,7 +22,7 @@ use crate::{
 #[serde(try_from = "String", into = "String")]
 pub struct Glob {
     pattern: String,
-    lower: Vec<char>,
+    chars: Vec<char>,
 }
 
 impl FromStr for Glob {
@@ -33,7 +33,7 @@ impl FromStr for Glob {
         }
         Ok(Self {
             pattern: s.to_owned(),
-            lower: s.to_lowercase().chars().collect(),
+            chars: s.chars().collect(),
         })
     }
 }
@@ -60,9 +60,12 @@ impl fmt::Display for Glob {
 impl Glob {
     /// Linear wildcard match with one backtrack point. `*` is tested before
     /// a literal match, so a `*` in the name cannot swallow the wildcard.
+    /// Case is folded per character, never on the whole string: lowercasing
+    /// can turn one character into several (`İ` → `i` + U+0307), and `?`
+    /// must consume exactly one character of the name.
     pub fn matches(&self, name: &str) -> bool {
-        let p = &self.lower;
-        let s: Vec<char> = name.to_lowercase().chars().collect();
+        let p = &self.chars;
+        let s: Vec<char> = name.chars().collect();
         let (mut i, mut j) = (0, 0);
         let mut star: Option<(usize, usize)> = None;
         while j < s.len() {
@@ -71,7 +74,7 @@ impl Glob {
                     star = Some((i, j));
                     i += 1;
                 }
-                Some(&c) if c == '?' || Some(&c) == s.get(j) => {
+                Some(&c) if c == '?' || s.get(j).is_some_and(|&n| same_letter(c, n)) => {
                     i += 1;
                     j += 1;
                 }
@@ -87,6 +90,11 @@ impl Glob {
         }
         p.iter().skip(i).all(|&c| c == '*')
     }
+}
+
+/// Case-insensitive equality of two characters.
+fn same_letter(a: char, b: char) -> bool {
+    a == b || a.to_lowercase().eq(b.to_lowercase())
 }
 
 /// What a rule tests.
@@ -308,6 +316,11 @@ mod tests {
         // A `*` in the name is still matched by the wildcard (was a bug).
         assert!(glob("*a", "*ba"));
         assert!(glob("*.txt", "a*b.txt"));
+        // A literal `*` in the name never consumes the pattern's wildcard.
+        assert!(glob("*.dmg", "*x.dmg"));
+        // `?` takes one character even where lowercasing makes two.
+        assert!(glob("?.txt", "İ.txt"));
+        assert!(glob("?.txt", "A.txt"));
     }
 
     #[test]

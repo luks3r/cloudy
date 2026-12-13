@@ -3,6 +3,7 @@
 //! 75 quota exhausted. `health` exits 1 when something needs attention.
 
 mod config_file;
+mod doctor;
 mod local;
 mod log;
 mod mount;
@@ -12,6 +13,8 @@ mod power;
 mod rclone;
 mod restic;
 mod restore;
+mod secrets;
+mod setup;
 mod state_file;
 
 use std::{ffi::OsString, path::PathBuf, process::ExitCode};
@@ -69,6 +72,11 @@ enum Cmd {
     },
     /// Mount the archive at `archive.mount.point` (foreground; for a service).
     Mount,
+    /// Once per machine: secrets (Proton Pass + keychain), Drive sign-in,
+    /// repository. Interactive; safe to repeat.
+    Setup,
+    /// Check everything scheduled runs need; changes nothing.
+    Doctor,
     /// Inspect configuration.
     #[command(subcommand)]
     Config(ConfigCmd),
@@ -161,6 +169,31 @@ fn real_main() -> Result<ExitCode> {
             for l in lines {
                 println!("{l}");
             }
+            return Ok(if ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            });
+        }
+        Cmd::Setup => {
+            let cfg = load()?;
+            let host = config_file::host(&cfg);
+            let r = cfg
+                .backup
+                .is_some()
+                .then(|| restic(&cfg, &host))
+                .transpose()?;
+            setup::run(&cfg, r.as_ref())?;
+        }
+        Cmd::Doctor => {
+            let cfg = load()?;
+            let host = config_file::host(&cfg);
+            let r = cfg
+                .backup
+                .is_some()
+                .then(|| restic(&cfg, &host))
+                .transpose()?;
+            let ok = doctor::run(&cfg, r.as_ref(), &state.peek()?);
             return Ok(if ok {
                 ExitCode::SUCCESS
             } else {

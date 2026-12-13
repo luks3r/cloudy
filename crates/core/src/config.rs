@@ -25,10 +25,26 @@ pub struct Config {
     pub host: Option<Host>,
     pub backup: Option<BackupConfig>,
     pub archive: Option<ArchiveConfig>,
+    pub setup: Option<SetupConfig>,
     remotes: BTreeMap<String, RemoteConfig>,
 }
 
 impl Config {
+    /// rclone remotes the jobs use, each once.
+    pub fn remotes(&self) -> Vec<&Remote> {
+        let mut out: Vec<&Remote> = Vec::new();
+        let used = self.backup.as_ref().map(|b| &b.remote);
+        for r in used
+            .into_iter()
+            .chain(self.archive.as_ref().map(|a| &a.remote))
+        {
+            if !out.iter().any(|o| o.rclone_remote == r.rclone_remote) {
+                out.push(r);
+            }
+        }
+        out
+    }
+
     pub fn backup(&self) -> Result<&BackupConfig, Error> {
         self.backup.as_ref().ok_or(Error::MissingSection("backup"))
     }
@@ -122,6 +138,24 @@ pub enum Encryption {
     Plain,
 }
 
+/// Where `cloudy setup` keeps secrets: generated once into a Proton Pass
+/// item (so every machine reads the same ones back), copied into the OS
+/// credential store for unattended runs. The jobs' `*_command`s should read
+/// those entries (`examples/config.toml`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetupConfig {
+    #[serde(default = "default_vault")]
+    pub proton_pass_vault: String,
+    pub proton_pass_item: String,
+    /// Proton Pass login of the Google account, shown at sign-in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub google_account_item: Option<String>,
+    /// Keychain / Secret Service `service`; accounts are `restic-password`,
+    /// `archive-password`, `archive-salt`.
+    pub keychain_service: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MountConfig {
@@ -143,6 +177,8 @@ struct RawConfig {
     backup: Option<RawBackup>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     archive: Option<RawArchive>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    setup: Option<SetupConfig>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -215,6 +251,9 @@ fn default_check_subset() -> String {
 }
 fn default_alert_after() -> Days {
     Days(2)
+}
+fn default_vault() -> String {
+    "Personal".into()
 }
 fn default_cache_max_size() -> String {
     "20G".into()
@@ -314,6 +353,7 @@ impl TryFrom<RawConfig> for Config {
             host: raw.host,
             backup,
             archive,
+            setup: raw.setup,
             remotes: raw.remotes,
         })
     }
@@ -323,6 +363,7 @@ impl From<Config> for RawConfig {
     fn from(c: Config) -> Self {
         Self {
             host: c.host,
+            setup: c.setup,
             remotes: c.remotes,
             backup: c.backup.map(|b| RawBackup {
                 remote: b.remote.key,
@@ -386,6 +427,18 @@ mod tests {
         assert!(matches!(a.encryption, Encryption::Crypt { .. }));
         assert_eq!(a.min_age_days, Days(7));
         assert!(!a.rules.is_empty());
+    }
+
+    #[test]
+    fn remotes_listed_once() {
+        let cfg = parse(EXAMPLE).unwrap();
+        let names: Vec<_> = cfg
+            .remotes()
+            .iter()
+            .map(|r| r.rclone_remote.as_str())
+            .collect();
+        assert_eq!(names, ["gdrive"]);
+        assert_eq!(cfg.setup.unwrap().proton_pass_vault, "Personal");
     }
 
     #[test]

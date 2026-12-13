@@ -43,5 +43,18 @@ repo_path = "restic/{host}" # folder inside the remote; {host} gives each machin
 password_command = "security find-generic-password -s cloudy-restic -w"
 paths = ["/Users/me/Documents", "/Users/me/Projects"]
 excludes = ["**/node_modules", "**/target", "**/.cache", "**/Library/Caches", "**/Library/CloudStorage", "**/Library/Mobile Documents"]
+exclude_files = ["/Users/me/.config/cloudy/excludes.txt"]  # read at run time; missing = warning
+exclude_if_present = ["pyvenv.cfg"]  # a folder holding this file is skipped (folders with CACHEDIR.TAG always are)
 tags = ["auto"]
 pack_size_mib = 64
+# Upkeep after a successful snapshot (ADR-0012). No retention = snapshots are never deleted.
+retention = { within = "2d", daily = 30, weekly = 12, monthly = 12 }  # restic --keep-*
+prune_every_days = 7        # default
+check_every_days = 30       # default; integrity check of a data sample + restore test of a canary file
+check_subset = "2G"         # default; restic --read-data-subset
+alert_after_days = 2        # default; notify when no backup succeeded this long (offline skips count)
+
+# Folders holding `marker` lose these subfolders (found at run time, up to 6 levels deep).
+[[backup.exclude_markers]]
+marker = "ProjectSettings/ProjectVersion.txt"   # Unity project
+exclude = ["Library", "Temp", "Logs", "obj"]

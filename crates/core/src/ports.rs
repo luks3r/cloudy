@@ -245,8 +245,31 @@ pub struct BackupReport {
     pub last_error: Option<String>,
 }
 
+/// Whether a backup can start, from a cheap repository read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Probe {
+    Ready,
+    NoRepository,
+    /// The password opens no key of the repository.
+    WrongPassword,
+    /// Password command failed (keychain locked, not logged in).
+    PasswordUnavailable(String),
+    /// Repository unreachable (offline, provider down).
+    Unreachable(String),
+}
+
 /// The restic repository of this machine (ADR-0002).
 pub trait Snapshots {
     fn init(&self) -> Result<(), Error>;
-    fn backup(&self, dry_run: bool) -> Result<BackupReport, Error>;
+    fn probe(&self) -> Probe;
+    /// Back up the configured paths plus a canary file holding `canary`.
+    fn backup(&self, dry_run: bool, canary: &str) -> Result<BackupReport, Error>;
+    /// Remove locks of dead restic processes; snapshots stay untouched.
+    fn unlock_stale(&self) -> Result<(), Error>;
+    /// Apply the retention policy to this host's snapshots and prune.
+    fn forget_and_prune(&self) -> Result<(), Error>;
+    /// Integrity check of the structure and a sample of the data.
+    fn check(&self) -> Result<(), Error>;
+    /// Canary content in this host's latest snapshot (a real restore).
+    fn read_canary(&self) -> Result<String, Error>;
 }

@@ -32,8 +32,13 @@
           };
           cargoLock.lockFile = ./Cargo.lock;
           nativeBuildInputs = [ pkgs.makeWrapper ];
-          # store tests drive real rclone against `:local:` remotes.
-          nativeCheckInputs = [ pkgs.rclone ];
+          # Adapter tests drive real rclone and restic against `:local:` remotes.
+          nativeCheckInputs = [
+            pkgs.rclone
+            pkgs.restic
+          ];
+          # restic needs a writable cache dir.
+          preCheck = "export HOME=$TMPDIR";
           postInstall = ''
             wrapProgram $out/bin/cloudy --prefix PATH : ${
               pkgs.lib.makeBinPath [

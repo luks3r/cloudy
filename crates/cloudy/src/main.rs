@@ -1,17 +1,18 @@
 //! CLI entry: wires the adapters into the core use cases (ADR-0010).
 //! Exit codes for `run` commands: 0 success/skipped, 1 failed, 3 partial,
-//! 75 quota exhausted.
+//! 75 quota exhausted. `health` exits 1 when something needs attention.
 
 mod config_file;
 mod local;
 mod log;
+mod notify;
 mod paths;
 mod power;
 mod rclone;
 mod restic;
 mod state_file;
 
-use std::{path::PathBuf, process::ExitCode};
+use std::{ffi::OsString, path::PathBuf, process::ExitCode};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -19,8 +20,8 @@ use cloudy_core::{
     archive::{self, Action, Ports},
     backup,
     ports::{Snapshots, StateStore},
-    state::{Outcome, Run},
-    types::ArchivePath,
+    state::{Job, Outcome, Run, State},
+    types::{ArchivePath, Host, ago},
 };
 
 use crate::{
@@ -53,6 +54,16 @@ enum Cmd {
         limit: usize,
         #[arg(long)]
         json: bool,
+    },
+    /// One line per job; exits 1 when something needs attention.
+    Health,
+    /// Run restic against this machine's backup repository.
+    Restic {
+        /// Another machine's repository (`{host}` in repo_path).
+        #[arg(long)]
+        host: Option<Host>,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<OsString>,
     },
     /// Inspect configuration.
     #[command(subcommand)]
@@ -120,7 +131,28 @@ fn real_main() -> Result<ExitCode> {
         Cmd::Init => {
             let cfg = load()?;
             let host = config_file::host(&cfg);
-            Restic::new(cfg.backup()?, &host).init()?;
+            restic(cfg.backup()?, &host).init()?;
+        }
+        Cmd::Restic { host, args } => {
+            let cfg = load()?;
+            let host = host.unwrap_or_else(|| config_file::host(&cfg));
+            let status = restic(cfg.backup()?, &host).command().args(args).status()?;
+            return Ok(ExitCode::from(
+                u8::try_from(status.code().unwrap_or(1)).unwrap_or(1),
+            ));
+        }
+        Cmd::Health => {
+            let cfg = load()?;
+            let st = state.peek()?;
+            let (ok, lines) = health(&cfg, &st, clock());
+            for l in lines {
+                println!("{l}");
+            }
+            return Ok(if ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            });
         }
         Cmd::Config(ConfigCmd::Show) => print!("{}", toml::to_string_pretty(&load()?)?),
         Cmd::Backup(BackupCmd::Run { dry_run }) => {
@@ -128,13 +160,18 @@ fn real_main() -> Result<ExitCode> {
             let host = config_file::host(&cfg);
             let _awake = KeepAwake::start();
             let b = cfg.backup()?;
-            return finish(&backup::run(
-                b,
-                &Restic::new(b, &host),
-                &state,
-                &clock,
-                dry_run,
-            )?);
+            let run = backup::run(b, &restic(b, &host), &state, &clock, dry_run)?;
+            if !dry_run
+                && let Some(text) = backup::alert(
+                    &run,
+                    &state.peek()?,
+                    b.maintenance.alert_after_days,
+                    clock(),
+                )
+            {
+                notify::send(&text);
+            }
+            return finish(&run);
         }
         Cmd::Archive(ArchiveCmd::Run) => {
             let cfg = load()?;
@@ -151,6 +188,12 @@ fn real_main() -> Result<ExitCode> {
             let report = archive::run(a, &host, &ports)?;
             for e in &report.errors {
                 eprintln!("error: {e}");
+            }
+            if report.run.outcome == Outcome::Failed {
+                notify::send(&format!(
+                    "Archive failed: {}",
+                    report.run.message.as_deref().unwrap_or("see cloudy status")
+                ));
             }
             return finish(&report.run);
         }
@@ -185,7 +228,7 @@ fn real_main() -> Result<ExitCode> {
                 archive::get(&store, &LocalFs, &known, &dest, &to)?.display()
             );
         }
-        Cmd::Status { limit, json } => print_status(state.peek()?.recent(limit), json)?,
+        Cmd::Status { limit, json } => print_status(&state.peek()?, limit, json)?,
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -201,7 +244,52 @@ fn finish(run: &Run) -> Result<ExitCode> {
     })
 }
 
-fn print_status(recent: &[Run], json: bool) -> Result<()> {
+/// This machine's restic adapter; the canary lives in the state dir.
+fn restic<'a>(cfg: &'a cloudy_core::config::BackupConfig, host: &'a Host) -> Restic<'a> {
+    Restic::new(cfg, host, paths::state_dir().join("canary"))
+}
+
+fn health(cfg: &cloudy_core::config::Config, st: &State, now: u64) -> (bool, Vec<String>) {
+    let mut ok = true;
+    let mut lines = Vec::new();
+    if let Some(b) = &cfg.backup {
+        let (fine, line) = backup::health(b, st, now);
+        ok &= fine;
+        lines.push(line);
+    }
+    if cfg.archive.is_some() {
+        lines.push(match st.last(Job::Archive) {
+            None => "archive: no runs yet".into(),
+            Some(r) => {
+                ok &= r.outcome != Outcome::Failed;
+                format!(
+                    "archive: last run {:?} {} ago",
+                    r.outcome,
+                    ago(now.saturating_sub(r.finished))
+                )
+            }
+        });
+    }
+    (ok, lines)
+}
+
+fn print_status(st: &State, limit: usize, json: bool) -> Result<()> {
+    let recent = st.recent(limit);
+    if !json {
+        let now = state_file::now();
+        let at = |t: Option<u64>| {
+            t.map_or("never".into(), |t| {
+                format!("{} ago", ago(now.saturating_sub(t)))
+            })
+        };
+        let m = &st.backup;
+        println!(
+            "backup: last success {}, prune {}, check {}\n",
+            at(m.last_success),
+            at(m.last_prune),
+            at(m.last_check)
+        );
+    }
     if json {
         for r in recent {
             println!("{}", serde_json::to_string(r)?);
@@ -276,15 +364,6 @@ fn print_plan(items: &[archive::Item], json: bool) -> Result<()> {
         );
     }
     Ok(())
-}
-
-fn ago(secs: u64) -> String {
-    match secs {
-        s if s < 60 => format!("{s}s"),
-        s if s < 3600 => format!("{}m", s / 60),
-        s if s < 86400 => format!("{}h", s / 3600),
-        s => format!("{}d", s / 86400),
-    }
 }
 
 /// `1234` → `1.2 KB`, in integer math (no lossy float casts).

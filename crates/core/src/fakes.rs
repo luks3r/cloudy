@@ -25,17 +25,10 @@ impl StateStore for Mem {
         Ok(())
     }
     fn load(&self, (): &()) -> io::Result<State> {
-        let s = self.state.borrow();
-        Ok(State {
-            runs: s.runs.clone(),
-            quota_hits: s.quota_hits.clone(),
-        })
+        Ok(self.state.borrow().clone())
     }
     fn save(&self, (): &(), st: &State) -> io::Result<()> {
-        *self.state.borrow_mut() = State {
-            runs: st.runs.clone(),
-            quota_hits: st.quota_hits.clone(),
-        };
+        *self.state.borrow_mut() = st.clone();
         Ok(())
     }
     fn peek(&self) -> io::Result<State> {

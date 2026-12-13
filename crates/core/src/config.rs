@@ -13,7 +13,8 @@ use crate::{
     remote::{Profile, Remote},
     rules::Rule,
     types::{
-        AbsPath, Days, Host, Invalid, NonEmpty, PackSizeMib, RemoteDir, RepoPath, ShellCommand,
+        AbsPath, Days, Host, Invalid, NonEmpty, PackSizeMib, RelPath, RemoteDir, RepoPath,
+        Retention, ShellCommand,
     },
 };
 
@@ -55,8 +56,37 @@ pub struct BackupConfig {
     pub password_command: ShellCommand,
     pub paths: NonEmpty<AbsPath>,
     pub excludes: Vec<String>,
+    /// restic exclude files, read at run time (editable without a rebuild).
+    pub exclude_files: Vec<AbsPath>,
+    /// A folder holding a file of this name is skipped (`pyvenv.cfg`).
+    pub exclude_if_present: Vec<String>,
+    pub exclude_markers: Vec<ExcludeMarker>,
     pub tags: Vec<String>,
     pub pack_size_mib: PackSizeMib,
+    pub maintenance: Maintenance,
+}
+
+/// Folders found at run time: a folder holding `marker` loses its
+/// `exclude` subfolders (Unity: `ProjectSettings/ProjectVersion.txt` →
+/// `Library`, `Temp`, `Logs`, `obj`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExcludeMarker {
+    pub marker: RelPath,
+    pub exclude: NonEmpty<RelPath>,
+}
+
+/// What runs after a successful backup, and when to raise an alarm.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Maintenance {
+    /// restic `forget --prune` policy for this host; empty = never forget.
+    pub retention: Retention,
+    pub prune_every_days: Days,
+    /// `restic check --read-data-subset` plus a restore test.
+    pub check_every_days: Days,
+    pub check_subset: String,
+    /// Notify when no backup succeeded for this long (offline skips too).
+    pub alert_after_days: Days,
 }
 
 #[derive(Debug, Clone)]
@@ -108,10 +138,26 @@ struct RawBackup {
     paths: NonEmpty<AbsPath>,
     #[serde(default)]
     excludes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    exclude_files: Vec<AbsPath>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    exclude_if_present: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    exclude_markers: Vec<ExcludeMarker>,
     #[serde(default)]
     tags: Vec<String>,
     #[serde(default = "default_pack_size_mib")]
     pack_size_mib: PackSizeMib,
+    #[serde(default, skip_serializing_if = "Retention::is_empty")]
+    retention: Retention,
+    #[serde(default = "default_prune_every")]
+    prune_every_days: Days,
+    #[serde(default = "default_check_every")]
+    check_every_days: Days,
+    #[serde(default = "default_check_subset")]
+    check_subset: String,
+    #[serde(default = "default_alert_after")]
+    alert_after_days: Days,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -135,6 +181,18 @@ struct RawArchive {
 
 fn default_pack_size_mib() -> PackSizeMib {
     PackSizeMib::MIN.saturating_add(63)
+}
+fn default_prune_every() -> Days {
+    Days(7)
+}
+fn default_check_every() -> Days {
+    Days(30)
+}
+fn default_check_subset() -> String {
+    "2G".into()
+}
+fn default_alert_after() -> Days {
+    Days(2)
 }
 fn default_archive_path() -> RemoteDir {
     RemoteDir::archive_default()
@@ -174,8 +232,18 @@ impl TryFrom<RawConfig> for Config {
                     password_command: b.password_command,
                     paths: b.paths,
                     excludes: b.excludes,
+                    exclude_files: b.exclude_files,
+                    exclude_if_present: b.exclude_if_present,
+                    exclude_markers: b.exclude_markers,
                     tags: b.tags,
                     pack_size_mib: b.pack_size_mib,
+                    maintenance: Maintenance {
+                        retention: b.retention,
+                        prune_every_days: b.prune_every_days,
+                        check_every_days: b.check_every_days,
+                        check_subset: b.check_subset,
+                        alert_after_days: b.alert_after_days,
+                    },
                 })
             })
             .transpose()?;
@@ -225,8 +293,16 @@ impl From<Config> for RawConfig {
                 password_command: b.password_command,
                 paths: b.paths,
                 excludes: b.excludes,
+                exclude_files: b.exclude_files,
+                exclude_if_present: b.exclude_if_present,
+                exclude_markers: b.exclude_markers,
                 tags: b.tags,
                 pack_size_mib: b.pack_size_mib,
+                retention: b.maintenance.retention,
+                prune_every_days: b.maintenance.prune_every_days,
+                check_every_days: b.maintenance.check_every_days,
+                check_subset: b.maintenance.check_subset,
+                alert_after_days: b.maintenance.alert_after_days,
             }),
             archive: c.archive.map(|a| {
                 let (encrypt, password_command) = match a.encryption {

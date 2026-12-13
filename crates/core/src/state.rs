@@ -60,7 +60,19 @@ impl Run {
     }
 }
 
-#[derive(Debug, Default, Deserialize, Serialize)]
+/// When backup upkeep last happened on this machine (unix seconds).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct BackupMarks {
+    /// Last snapshot written (restic exit 0 or 3).
+    pub last_success: Option<u64>,
+    pub last_prune: Option<u64>,
+    /// Last integrity check and restore test that passed.
+    pub last_check: Option<u64>,
+    /// Canary content in the latest snapshot; the restore test reads it back.
+    pub canary: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct State {
     pub runs: Vec<Run>,
     /// When each rclone remote last refused uploads. The refused run
@@ -68,6 +80,8 @@ pub struct State {
     /// next run from hitting the cap again.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub quota_hits: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub backup: BackupMarks,
 }
 
 impl State {
@@ -75,6 +89,11 @@ impl State {
         self.runs.push(run);
         let excess = self.runs.len().saturating_sub(MAX_RUNS);
         self.runs.drain(..excess);
+    }
+
+    /// The latest run of `job`.
+    pub fn last(&self, job: Job) -> Option<&Run> {
+        self.runs.iter().rev().find(|r| r.job == job)
     }
 
     pub fn recent(&self, limit: usize) -> &[Run] {

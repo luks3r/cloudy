@@ -16,10 +16,13 @@ archive: lock ─▶ quota check ─▶ identify (.cloudy/archive-id) ─▶ pla
          ─▶ cryptcheck = Verified ─▶ claim (rename + identity) ─▶ journal append+fsync
          = Recorded ─▶ OS trash
          ─▶ mirror journal to .cloudy/manifests/<writer-id>.jsonl (one document per machine)
-backup:  lock ─▶ quota check ─▶ restic --host <host> (--json)
+backup:  lock ─▶ quota check ─▶ probe (password, cat config; offline = skipped)
+         ─▶ restic backup --host <host> (--json, + canary file)
          ─▶ rclone serve restic --stdio ─▶ gdrive:<repo_path with {host}>
+         ─▶ upkeep when due (ADR-0012): unlock stale ─▶ forget --prune (if retention)
+            ─▶ check --read-data-subset + dump canary ─▶ alert? ─▶ desktop notification
 
-state: ~/.local/state/cloudy/{state.json, lock, writer-id, archive-<id>.jsonl}
+state: ~/.local/state/cloudy/{state.json, lock, writer-id, canary, archive-<id>.jsonl}
 ```
 
 ## Crates (ADR-0010)
@@ -33,23 +36,23 @@ state: ~/.local/state/cloudy/{state.json, lock, writer-id, archive-<id>.jsonl}
 | `rules` | archive rules, built-ins, `decide` (ADR-0011) |
 | `category` | category + `YYYY-MM` of a file |
 | `manifest` | archive entries, per-document parsing, sha/dest indexes, malformed-line count |
-| `state` | run history, quota: 24 h block after a provider refusal, else upload ledger |
+| `state` | run history, backup marks (last success/prune/check, canary), quota: 24 h block after a provider refusal, else upload ledger |
 | `ports` | `ArchiveStore`, `LocalFiles`, `StateStore`, `Snapshots`, `Clock`; proof tokens `Verified`, `Recorded` |
 | `archive` | use cases: `plan`, `open`, `run`, `get`, `verify_item` |
-| `backup` | use case: `run` (outcome + message from restic exit) |
+| `backup` | use case: `run` (probe, snapshot, upkeep), `alert`, `health` |
 
 | Adapter (`crates/cloudy`) | Implements |
 |---|---|
 | `rclone` | `ArchiveStore` (crypt layer, archive id/key check, upload/compare/download, mirrors); provider flags |
-| `restic` | `Snapshots` (command, JSON summary, exit classification) |
+| `restic` | `Snapshots` (command, JSON summary, exit classification, canary, marker excludes) |
 | `local` | `LocalFiles` (scan, hash, claim/restore, OS trash, safe download target) |
 | `state_file` | `StateStore` (JSON state, job lock, writer id, journal append+fsync), clock |
 | `config_file`, `paths` | config load, host fallback (short hostname), XDG dirs |
-| `power`, `log` | macOS keep-awake, launchd log rotation |
+| `power`, `log`, `notify` | macOS keep-awake, launchd log rotation, desktop notifications |
 | `main` | CLI (clap), output, exit codes |
 
 ## CLI
-`archive plan|run|find|get` · `backup run` · `init` (restic repo) · `status` · `config show`
+`archive plan|run|find|get` · `backup run` · `init` (restic repo) · `restic [--host H] <args>` · `status` · `health` · `config show`
 
 ## External
 - `restic`, `rclone` on PATH (Nix wrapper provides them).
@@ -66,5 +69,4 @@ state: ~/.local/state/cloudy/{state.json, lock, writer-id, archive-<id>.jsonl}
 ## Next
 - Archive directories (whole-tree, settle by newest mtime).
 - Stale-file handling for rule-skipped entries (organize-style move to a local folder, or trash; needs its own ADR) + desktop notification.
-- Retention + `restic check` for backup.
 - Proton Drive profile tuning.

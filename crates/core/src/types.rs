@@ -384,6 +384,16 @@ impl FromStr for ShellCommand {
 }
 string_newtype!(ShellCommand);
 
+/// `90` → `1m`: coarse age for people.
+pub fn ago(secs: u64) -> String {
+    match secs {
+        s if s < 60 => format!("{s}s"),
+        s if s < 3600 => format!("{}m", s / 60),
+        s if s < DAY_SECS => format!("{}h", s / 3600),
+        s => format!("{}d", s / DAY_SECS),
+    }
+}
+
 /// A number of days.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -403,6 +413,100 @@ impl fmt::Display for Days {
 
 /// restic pack size in MiB (never zero).
 pub type PackSizeMib = NonZeroU32;
+
+/// One `--keep-*` value of a restic `forget` policy.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Keep {
+    /// Snapshots to keep (`last`, `daily`, ...).
+    Count(u32),
+    /// restic duration (`within*`), e.g. `2d` or `1y6m`.
+    Duration(String),
+}
+
+const KEEP_COUNTS: [&str; 6] = ["last", "hourly", "daily", "weekly", "monthly", "yearly"];
+const KEEP_DURATIONS: [&str; 6] = [
+    "within",
+    "within-hourly",
+    "within-daily",
+    "within-weekly",
+    "within-monthly",
+    "within-yearly",
+];
+
+/// restic duration: one or more `<digits><y|m|d|h>`.
+fn is_restic_duration(s: &str) -> bool {
+    let mut digits = 0;
+    for c in s.chars() {
+        match c {
+            '0'..='9' => digits += 1,
+            'y' | 'm' | 'd' | 'h' if digits > 0 => digits = 0,
+            _ => return false,
+        }
+    }
+    !s.is_empty() && digits == 0
+}
+
+/// restic `forget` policy: each entry becomes `--keep-<key>=<value>`.
+/// Empty = never forget anything (the default: deleting snapshots needs an
+/// explicit policy).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    try_from = "std::collections::BTreeMap<String, Keep>",
+    into = "std::collections::BTreeMap<String, Keep>"
+)]
+pub struct Retention(std::collections::BTreeMap<String, Keep>);
+
+impl TryFrom<std::collections::BTreeMap<String, Keep>> for Retention {
+    type Error = Invalid;
+    fn try_from(m: std::collections::BTreeMap<String, Keep>) -> Result<Self, Invalid> {
+        for (k, v) in &m {
+            match v {
+                Keep::Count(_) if KEEP_COUNTS.contains(&k.as_str()) => {}
+                Keep::Duration(d) if KEEP_DURATIONS.contains(&k.as_str()) => {
+                    if !is_restic_duration(d) {
+                        return Err(Invalid::new(
+                            "retention",
+                            d.clone(),
+                            "expected e.g. 2d or 1y6m",
+                        ));
+                    }
+                }
+                Keep::Count(_) | Keep::Duration(_) => {
+                    return Err(Invalid::new(
+                        "retention key",
+                        k.clone(),
+                        "last/hourly/daily/weekly/monthly/yearly take a number; within* a duration",
+                    ));
+                }
+            }
+        }
+        Ok(Self(m))
+    }
+}
+
+impl From<Retention> for std::collections::BTreeMap<String, Keep> {
+    fn from(r: Retention) -> Self {
+        r.0
+    }
+}
+
+impl Retention {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// `--keep-daily=30`, ...
+    pub fn args(&self) -> Vec<String> {
+        self.0
+            .iter()
+            .map(|(k, v)| match v {
+                Keep::Count(n) => format!("--keep-{k}={n}"),
+                Keep::Duration(d) => format!("--keep-{k}={d}"),
+            })
+            .collect()
+    }
+}
 
 /// A list with at least one element.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -474,6 +578,26 @@ mod tests {
         assert_eq!(p.resolve(&host), "restic/luksermacbook");
         assert!("restic/{user}".parse::<RepoPath>().is_err());
         assert!("bad host".parse::<Host>().is_err());
+    }
+
+    #[test]
+    fn retention_checks_keys_and_values() {
+        #[derive(Debug, Deserialize)]
+        struct T {
+            r: Retention,
+        }
+        let ok: T = toml::from_str("r = { daily = 30, within = \"2d\" }").unwrap();
+        assert_eq!(ok.r.args(), ["--keep-daily=30", "--keep-within=2d"]);
+        for bad in [
+            "r = { daily = \"30\" }",
+            "r = { within = 2 }",
+            "r = { within = \"2x\" }",
+            "r = { within = \"d\" }",
+            "r = { forever = 1 }",
+        ] {
+            assert!(toml::from_str::<T>(bad).is_err(), "{bad}");
+        }
+        assert!(is_restic_duration("1y6m2h"));
     }
 
     #[test]

@@ -17,6 +17,11 @@ pub fn config_file() -> PathBuf {
     xdg("XDG_CONFIG_HOME", ".config").join("cloudy/config.toml")
 }
 
+/// `~/Downloads`: where restores land.
+pub fn downloads_dir() -> PathBuf {
+    home().join("Downloads")
+}
+
 pub fn state_dir() -> PathBuf {
     xdg("XDG_STATE_HOME", ".local/state").join("cloudy")
 }

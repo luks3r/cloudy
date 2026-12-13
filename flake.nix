@@ -44,6 +44,7 @@
               pkgs.lib.makeBinPath [
                 pkgs.restic
                 pkgs.rclone
+                pkgs.fzf # backup restore
               ]
             }
           '';

@@ -10,6 +10,7 @@ mod paths;
 mod power;
 mod rclone;
 mod restic;
+mod restore;
 mod state_file;
 
 use std::{ffi::OsString, path::PathBuf, process::ExitCode};
@@ -76,6 +77,15 @@ enum BackupCmd {
     Run {
         #[arg(long)]
         dry_run: bool,
+    },
+    /// Pick files and folders from a snapshot (fzf); restores into a new
+    /// folder in ~/Downloads, never over existing files.
+    Restore {
+        /// Another machine's repository (`{host}` in repo_path).
+        #[arg(long)]
+        host: Option<Host>,
+        /// Snapshot id [default: pick one]
+        snapshot: Option<String>,
     },
 }
 
@@ -172,6 +182,16 @@ fn real_main() -> Result<ExitCode> {
                 notify::send(&text);
             }
             return finish(&run);
+        }
+        Cmd::Backup(BackupCmd::Restore { host, snapshot }) => {
+            let cfg = load()?;
+            let host = host.unwrap_or_else(|| config_file::host(&cfg));
+            let target = restore::interactive(
+                &restic(cfg.backup()?, &host),
+                snapshot,
+                &paths::downloads_dir(),
+            )?;
+            println!("restored into {}", target.display());
         }
         Cmd::Archive(ArchiveCmd::Run) => {
             let cfg = load()?;

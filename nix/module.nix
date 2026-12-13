@@ -15,14 +15,16 @@ let
   exe = lib.getExe cfg.package;
   inherit (pkgs.stdenv.hostPlatform) isLinux isDarwin;
 
+  # One schedule shape for both platforms: launchd StartCalendarInterval
+  # (catches up after sleep, unlike StartInterval) and systemd OnCalendar.
   jobDefaults = {
     backup = {
-      onCalendar = "hourly";
-      interval = 3600;
+      hours = null;
+      minute = 0;
     };
     archive = {
-      onCalendar = "daily";
-      interval = 86400;
+      hours = [ 12 ];
+      minute = 30;
     };
   };
 
@@ -37,21 +39,42 @@ let
             type = lib.types.bool;
             default = cfg.settings ? ${job};
             defaultText = lib.literalExpression "settings ? ${job}";
-            description = "Run on a timer. macOS: TCC-protected sources (Downloads, Documents) need `macosRunner`.";
+            description = "Run on a schedule. macOS: TCC-protected sources (Downloads, Documents) need `macosRunner`.";
           };
-          onCalendar = lib.mkOption {
-            type = lib.types.str;
-            default = d.onCalendar;
-            description = "systemd OnCalendar expression (Linux).";
+          hours = lib.mkOption {
+            type = lib.types.nullOr (lib.types.listOf (lib.types.ints.between 0 23));
+            default = d.hours;
+            example = [
+              9
+              21
+            ];
+            description = "Hours of the day to run at; `null` = every hour.";
           };
-          interval = lib.mkOption {
-            type = lib.types.ints.positive;
-            default = d.interval;
-            description = "launchd StartInterval in seconds (macOS).";
+          minute = lib.mkOption {
+            type = lib.types.ints.between 0 59;
+            default = d.minute;
+            description = "Minute of the hour to run at.";
           };
         };
       };
     };
+
+  pad = n: lib.fixedWidthNumber 2 n;
+  onCalendar =
+    s:
+    let
+      hours = if s.hours == null then "*" else lib.concatMapStringsSep "," pad s.hours;
+    in
+    "*-*-* ${hours}:${pad s.minute}:00";
+  calendarInterval =
+    s:
+    if s.hours == null then
+      [ { Minute = s.minute; } ]
+    else
+      map (h: {
+        Hour = h;
+        Minute = s.minute;
+      }) s.hours;
 
   enabledJobs = lib.filterAttrs (_: s: s.enable) cfg.schedule;
 
@@ -70,7 +93,7 @@ let
       timer = {
         Unit.Description = "cloudy ${job} schedule";
         Timer = {
-          OnCalendar = s.onCalendar;
+          OnCalendar = onCalendar s;
           Persistent = true;
           RandomizedDelaySec = "5m";
         };
@@ -138,7 +161,9 @@ in
                 job
                 "run"
               ];
-              StartInterval = s.interval;
+              StartCalendarInterval = calendarInterval s;
+              # cloudy rotates this file itself (launchd never does).
+              EnvironmentVariables.CLOUDY_LOG_FILE = logFile job;
               ProcessType = "Background";
               LowPriorityIO = true;
               StandardOutPath = logFile job;

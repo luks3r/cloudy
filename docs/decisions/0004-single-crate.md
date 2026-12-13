@@ -1,6 +1,6 @@
 # 0004 Single crate until real boundaries appear
 
-Status: accepted
+Status: superseded by 0010
 
 Context: Early project; crate splits are cheap later, costly to undo when premature.
 

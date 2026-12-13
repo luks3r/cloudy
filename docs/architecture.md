@@ -5,32 +5,48 @@ Current state only. Decisions: `decisions/index.md`.
 ## Flow
 ```
 HM module ──generates──▶ ~/.config/cloudy/config.toml
-systemd timer / launchd agent per job ──▶ cloudy {archive,backup} run
+systemd timer / launchd StartCalendarInterval per job ──▶ cloudy {archive,backup} run
+  default: backup hourly at :00, archive daily at 12:30 (`schedule.<job>.{hours,minute}`)
   macOS: launchd ──▶ ~/Applications/CloudyRunner.app ──spawn──▶ cloudy   (TCC identity, ADR-0008)
+  macOS: cloudy holds `caffeinate -i -w <pid>` while running; rotates $CLOUDY_LOG_FILE at 5 MB
 
-archive: lock ─▶ identify (.cloudy/archive-id) ─▶ plan (rules, age, category,
-         fingerprint, sha256, dedup vs manifest)
+archive: lock ─▶ quota check ─▶ identify (.cloudy/archive-id) ─▶ plan (rules, age,
+         category, fingerprint, sha256, dedup vs manifest; orphaned claims reported)
          ─▶ rclone copyto --immutable ─▶ :crypt over gdrive:Archive
-         ─▶ cryptcheck ─▶ claim (rename + identity) ─▶ manifest append+fsync ─▶ OS trash
-         ─▶ mirror manifest to .cloudy/manifests/<writer-id>.jsonl
-backup:  restic (--json) ─▶ rclone serve restic --stdio ─▶ gdrive:restic
+         ─▶ cryptcheck = Verified ─▶ claim (rename + identity) ─▶ journal append+fsync
+         = Recorded ─▶ OS trash
+         ─▶ mirror journal to .cloudy/manifests/<writer-id>.jsonl (one document per machine)
+backup:  lock ─▶ quota check ─▶ restic --host <host> (--json)
+         ─▶ rclone serve restic --stdio ─▶ gdrive:<repo_path with {host}>
 
 state: ~/.local/state/cloudy/{state.json, lock, writer-id, archive-<id>.jsonl}
 ```
 
-## Modules (`src/`)
-| Module | Owns |
+## Crates (ADR-0010)
+`crates/core` (`cloudy-core`): no IO (enforced by its `clippy.toml`). `crates/cloudy`: adapters + CLI; depends on core, never the reverse.
+
+| Core module | Owns |
 |---|---|
+| `types` | checked newtypes: `Sha256`, `ArchivePath`, `RelPath`, `AbsPath`, `RemoteDir`, `RepoPath` (`{host}`), `Host`, `Days`, `NonEmpty`, ids |
+| `config` | TOML schema → valid `Config` (remotes resolved, `Encryption` enum) |
+| `remote` | `Profile` (provider limits as data), resolved `Remote` |
+| `rules` | archive rules, built-ins, `decide` (ADR-0011) |
+| `category` | category + `YYYY-MM` of a file |
+| `manifest` | archive entries, per-document parsing, sha/dest indexes, malformed-line count |
+| `state` | run history, quota: 24 h block after a provider refusal, else upload ledger |
+| `ports` | `ArchiveStore`, `LocalFiles`, `StateStore`, `Snapshots`, `Clock`; proof tokens `Verified`, `Recorded` |
+| `archive` | use cases: `plan`, `open`, `run`, `get`, `verify_item` |
+| `backup` | use case: `run` (outcome + message from restic exit) |
+
+| Adapter (`crates/cloudy`) | Implements |
+|---|---|
+| `rclone` | `ArchiveStore` (crypt layer, archive id/key check, upload/compare/download, mirrors); provider flags |
+| `restic` | `Snapshots` (command, JSON summary, exit classification) |
+| `local` | `LocalFiles` (scan, hash, claim/restore, OS trash, safe download target) |
+| `state_file` | `StateStore` (JSON state, job lock, writer id, journal append+fsync), clock |
+| `config_file`, `paths` | config load, host fallback (short hostname), XDG dirs |
+| `power`, `log` | macOS keep-awake, launchd log rotation |
 | `main` | CLI (clap), output, exit codes |
-| `paths` | XDG config/state dirs (same layout on macOS) |
-| `config` | TOML schema, defaults, validation |
-| `remote` | `Profile` (provider limits as data), restic repo URL, upload-limit detection |
-| `store` | archive rclone I/O: crypt layer, archive id/key check, upload/verify/cat/rcat/download |
-| `manifest` | archive JSONL entries, sha/dest indexes, local append+fsync |
-| `archive` | plan / run / find / get, fingerprints, categories, trash |
-| `rules` | archive rules: user + built-in skip/archive policy (ADR-0009) |
-| `backup` | restic invocation, summary parsing, outcome |
-| `state` | run history (all jobs), upload ledger, quota check, job lock, writer id |
 
 ## CLI
 `archive plan|run|find|get` · `backup run` · `init` (restic repo) · `status` · `config show`
@@ -42,13 +58,13 @@ state: ~/.local/state/cloudy/{state.json, lock, writer-id, archive-<id>.jsonl}
 - Passwords from `password_command` (Keychain / secret-tool / Proton Pass CLI).
 
 ## Outcomes
-`success` · `partial` (some files failed / restic exit 3) · `quota_exhausted` (Drive 750 GB/day) · `skipped` (ledger says quota spent) · `failed`.
+`success` · `partial` (some files failed / restic exit 3) · `quota_exhausted` (Drive 750 GB/day) · `skipped` (provider refused uploads in the last 24 h, or ledger says quota spent) · `failed`.
 
 ## Limits
 - Archive: top-level non-empty regular files only; directories skipped. Age = max(birth time, mtime).
 
 ## Next
 - Archive directories (whole-tree, settle by newest mtime).
-- Stale-file handling for rule-skipped entries (organize-style move to a local folder, or trash) + desktop notification.
+- Stale-file handling for rule-skipped entries (organize-style move to a local folder, or trash; needs its own ADR) + desktop notification.
 - Retention + `restic check` for backup.
 - Proton Drive profile tuning.

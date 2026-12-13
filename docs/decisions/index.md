@@ -5,9 +5,11 @@
 | [0001](0001-rclone-transport.md) | rclone is the transport for all remotes; provider quirks as data | accepted |
 | [0002](0002-restic-backup.md) | restic for backups, via rclone backend | accepted |
 | [0003](0003-nix-generates-config.md) | Nix generates config; app is Nix-agnostic; XDG paths on all OSes | accepted |
-| [0004](0004-single-crate.md) | Single crate until real boundaries appear | accepted |
+| [0004](0004-single-crate.md) | Single crate until real boundaries appear | superseded by 0010 |
 | [0005](0005-json-state.md) | JSON state file until a catalog is needed | accepted |
 | [0006](0006-encrypted-archive.md) | Archive: encrypted rclone files, manifest as truth, trash after verify | accepted |
 | [0007](0007-cli-first-no-daemon.md) | CLI first, no daemon yet | accepted |
 | [0008](0008-macos-tcc-runner.md) | macOS TCC runner app spawns cloudy | accepted |
-| [0009](0009-archive-rules.md) | Archive rules: user globs before built-ins (git, installers), first match wins | accepted |
+| [0009](0009-archive-rules.md) | Archive rules: user globs before built-ins (git, installers), first match wins | superseded by 0011 |
+| [0010](0010-hexagonal-workspace.md) | Hexagonal workspace: pure core + adapters; invariants in types | accepted |
+| [0011](0011-archive-rules-v2.md) | Archive rules v2: typed, built-in skips need explicit override | accepted |

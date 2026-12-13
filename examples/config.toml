@@ -16,6 +16,8 @@ encrypt = true              # default; rclone crypt, Drive sees only ciphertext 
 # Store the password somewhere besides this machine (e.g. Proton Pass): without it the archive is unreadable.
 # macOS: security add-generic-password -s cloudy-archive -a "$USER" -w
 password_command = "security find-generic-password -s cloudy-archive -w"
+# salt_command = "security find-generic-password -s cloudy-archive-salt -w"  # optional: crypt password2
+# prefix = "Downloads"      # optional: cloudy's folder inside the archive; the rest stays yours (ADR-0013)
 sources = ["/Users/me/Downloads"]
 min_age_days = 7            # default
 # partial_suffixes = [".part", ".crdownload", ".download", ".tmp", ".partial"]  # default
@@ -25,6 +27,11 @@ min_age_days = 7            # default
 # name = glob on the entry name (case-insensitive; * and ?), contains = relative path that must exist inside it.
 # action = "skip" keeps it local; "archive" archives it, optionally with its own min_age_days.
 # An "archive" rule never beats a built-in skip unless it says override_builtin = true (ADR-0011).
+# `cloudy mount` serves the whole archive here (files download on open); backups skip it.
+[archive.mount]
+point = "/Users/me/Archive"
+cache_max_size = "20G"      # default
+
 [[archive.rules]]
 name = "*.torrent"
 action = "skip"

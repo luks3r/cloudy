@@ -14,3 +14,4 @@
 | [0010](0010-hexagonal-workspace.md) | Hexagonal workspace: pure core + adapters; invariants in types | accepted |
 | [0011](0011-archive-rules-v2.md) | Archive rules v2: typed, built-in skips need explicit override | accepted |
 | [0012](0012-backup-upkeep.md) | Backup upkeep: opt-in retention, check + canary restore test, quiet offline skips | accepted |
+| [0013](0013-shared-archive-namespace.md) | Archive shares its crypt namespace (salt, prefix); `cloudy mount` at ~/Archive | accepted |

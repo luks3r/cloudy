@@ -1,9 +1,9 @@
 //! rclone: provider flags, and the archive store (`ArchiveStore`).
 //!
 //! The store is encrypted by default through an on-the-fly rclone crypt
-//! layer; the obscured password reaches rclone via `RCLONE_CRYPT_PASSWORD`,
-//! never argv or rclone.conf (ADR-0006). All archive rclone IO goes through
-//! here.
+//! layer; the obscured password (and salt) reach rclone via
+//! `RCLONE_CRYPT_PASSWORD{,2}`, never argv or rclone.conf (ADR-0006). All
+//! archive rclone IO goes through here, the mount included.
 
 use std::{
     io::Write,
@@ -48,32 +48,74 @@ const MIRROR_DIR: &str = ".cloudy/manifests";
 /// rclone exit codes for "directory not found" / "file not found".
 const RCLONE_NOT_FOUND: [i32; 2] = [3, 4];
 
-pub struct RcloneStore {
-    /// Prefix for paths inside the archive, e.g. `:crypt,remote="gdrive:Archive":`.
-    root: String,
+/// The archive as rclone sees it: the decrypted namespace and the keys.
+/// Shared by the store and the mount.
+pub struct ArchiveRemote {
+    /// Namespace root, e.g. `:crypt,remote="gdrive:Archive":`.
+    pub namespace: String,
     /// Underlying remote folder, e.g. `gdrive:Archive`.
     raw_root: String,
-    /// Obscured crypt password; `None` = plaintext store.
-    crypt_password: Option<String>,
+    /// Obscured crypt password and salt; `None` = plaintext.
+    crypt: Option<(String, Option<String>)>,
     flags: &'static [&'static str],
 }
 
-impl RcloneStore {
+impl ArchiveRemote {
     pub fn open(cfg: &ArchiveConfig) -> Result<Self> {
         let raw_root = format!("{}:{}", cfg.remote.rclone_remote, cfg.path);
-        let (root, crypt_password) = match &cfg.encryption {
-            Encryption::Crypt { password_command } => (
+        let (namespace, crypt) = match &cfg.encryption {
+            Encryption::Crypt {
+                password_command,
+                salt_command,
+            } => (
                 format!(":crypt,remote=\"{raw_root}\":"),
-                Some(obscure(&password(password_command)?)?),
+                Some((
+                    obscure(&password(password_command)?)?,
+                    salt_command
+                        .as_ref()
+                        .map(|c| password(c).and_then(|s| obscure(&s)))
+                        .transpose()?,
+                )),
             ),
             Encryption::Plain => (format!("{raw_root}/"), None),
         };
         Ok(Self {
-            root,
+            namespace,
             raw_root,
-            crypt_password,
+            crypt,
             flags: flags(cfg.remote.profile),
         })
+    }
+
+    /// `rclone` with provider flags and crypt keys in the environment.
+    pub fn command(&self) -> Command {
+        let mut cmd = Command::new("rclone");
+        cmd.args(self.flags);
+        if let Some((pw, salt)) = &self.crypt {
+            cmd.env("RCLONE_CRYPT_PASSWORD", pw);
+            if let Some(salt) = salt {
+                cmd.env("RCLONE_CRYPT_PASSWORD2", salt);
+            }
+        }
+        cmd
+    }
+}
+
+pub struct RcloneStore {
+    remote: ArchiveRemote,
+    /// Prefix for paths inside cloudy's part of the archive, e.g.
+    /// `:crypt,remote="gdrive:Archive":Downloads/`.
+    root: String,
+}
+
+impl RcloneStore {
+    pub fn open(cfg: &ArchiveConfig) -> Result<Self> {
+        let remote = ArchiveRemote::open(cfg)?;
+        let root = match &cfg.prefix {
+            Some(p) => format!("{}{p}/", remote.namespace),
+            None => remote.namespace.clone(),
+        };
+        Ok(Self { remote, root })
     }
 
     fn path(&self, rel: &str) -> String {
@@ -81,11 +123,8 @@ impl RcloneStore {
     }
 
     fn rclone(&self, args: &[&str], stdin: Option<&[u8]>) -> Result<Output, StoreError> {
-        let mut cmd = Command::new("rclone");
-        cmd.args(self.flags).args(args);
-        if let Some(pw) = &self.crypt_password {
-            cmd.env("RCLONE_CRYPT_PASSWORD", pw);
-        }
+        let mut cmd = self.remote.command();
+        cmd.args(args);
         cmd.stdin(if stdin.is_some() {
             Stdio::piped()
         } else {
@@ -155,8 +194,9 @@ impl RcloneStore {
         }
     }
 
-    fn raw_is_empty(&self) -> Result<bool, StoreError> {
-        let out = self.rclone(&["lsf", "--max-depth", "1", &self.raw_root], None)?;
+    /// Whether `dir` lists nothing (or does not exist).
+    fn is_empty(&self, dir: &str) -> Result<bool, StoreError> {
+        let out = self.rclone(&["lsf", "--max-depth", "1", dir], None)?;
         match out.status.code() {
             Some(0) => Ok(out.stdout.is_empty()),
             Some(c) if RCLONE_NOT_FOUND.contains(&c) => Ok(true),
@@ -169,17 +209,25 @@ impl RcloneStore {
 }
 
 impl ArchiveStore for RcloneStore {
+    /// Without a marker: rclone crypt silently hides names it cannot
+    /// decrypt, so a wrong key shows an empty namespace over a non-empty
+    /// folder. Data in cloudy's own folder without a marker is not ours.
     fn identify(&self, create: bool) -> Result<Option<ArchiveId>, StoreError> {
+        let raw = &self.remote.raw_root;
         match self.cat(ID_FILE)? {
             Some(body) => body
                 .trim()
                 .strip_prefix(ID_PREFIX)
                 .and_then(|id| id.parse().ok())
                 .map(Some)
-                .ok_or_else(|| {
-                    StoreError::Failed(format!("unrecognized {ID_FILE} in {}", self.raw_root))
-                }),
-            None if !self.raw_is_empty()? => Err(StoreError::WrongKey(self.raw_root.clone())),
+                .ok_or_else(|| StoreError::Failed(format!("unrecognized {ID_FILE} in {raw}"))),
+            None if self.remote.crypt.is_some()
+                && self.is_empty(&self.remote.namespace)?
+                && !self.is_empty(raw)? =>
+            {
+                Err(StoreError::WrongKey(raw.clone()))
+            }
+            None if !self.is_empty(&self.root)? => Err(StoreError::WrongKey(self.root.clone())),
             None if create => {
                 let hex =
                     random_hex(8).map_err(|e| StoreError::Failed(format!("random id: {e}")))?;
@@ -214,7 +262,7 @@ impl ArchiveStore for RcloneStore {
         let link = tmp.path().join(name);
         std::os::unix::fs::symlink(std::path::absolute(local).map_err(fail)?, &link)
             .map_err(fail)?;
-        let check = if self.crypt_password.is_some() {
+        let check = if self.remote.crypt.is_some() {
             "cryptcheck"
         } else {
             "check"
@@ -342,10 +390,13 @@ pub fn test_cfg(root: &Path, encrypt: bool) -> ArchiveConfig {
         encryption: if encrypt {
             Encryption::Crypt {
                 password_command: "echo test-password".parse().unwrap(),
+                salt_command: Some("echo test-salt".parse().unwrap()),
             }
         } else {
             Encryption::Plain
         },
+        prefix: None,
+        mount: None,
         sources: NonEmpty::try_from(vec![
             AbsPath::try_from(root.parent().unwrap().to_path_buf()).unwrap(),
         ])
@@ -460,11 +511,36 @@ mod tests {
         let id = test_store(&root, true).identify(true).unwrap().unwrap();
         assert_eq!(test_store(&root, true).identify(false).unwrap(), Some(id));
         let mut wrong = test_store(&root, true);
-        wrong.crypt_password = Some(obscure("other").unwrap());
+        wrong.remote.crypt = Some((obscure("other").unwrap(), None));
         assert!(matches!(
             wrong.identify(false),
             Err(StoreError::WrongKey(_))
         ));
+    }
+
+    #[test]
+    fn prefix_shares_the_namespace_with_user_files() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("remote");
+        let mut cfg = test_cfg(&root, true);
+        // The user's own files in the archive.
+        let user = RcloneStore::open(&cfg).unwrap();
+        user.rclone_ok(&["rcat", &user.path("Photos/a.jpg")], Some(b"x"))
+            .unwrap();
+        assert!(matches!(user.identify(true), Err(StoreError::WrongKey(_))));
+
+        cfg.prefix = Some("Downloads".parse().unwrap());
+        let s = RcloneStore::open(&cfg).unwrap();
+        let id = s.identify(true).unwrap().unwrap();
+        assert_eq!(s.identify(false).unwrap(), Some(id));
+
+        // Wrong salt: same password, nothing decrypts.
+        cfg.encryption = Encryption::Crypt {
+            password_command: "echo test-password".parse().unwrap(),
+            salt_command: Some("echo other-salt".parse().unwrap()),
+        };
+        let wrong = RcloneStore::open(&cfg).unwrap();
+        assert!(matches!(wrong.identify(true), Err(StoreError::WrongKey(_))));
     }
 
     #[test]

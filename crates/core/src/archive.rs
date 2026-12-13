@@ -715,6 +715,8 @@ mod tests {
             },
             path: "Archive".parse().unwrap(),
             encryption: Encryption::Plain,
+            prefix: None,
+            mount: None,
             sources: NonEmpty::try_from(vec![AbsPath::try_from(PathBuf::from("/src")).unwrap()])
                 .unwrap(),
             min_age_days: Days(7),

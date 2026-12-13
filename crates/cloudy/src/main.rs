@@ -5,6 +5,7 @@
 mod config_file;
 mod local;
 mod log;
+mod mount;
 mod notify;
 mod paths;
 mod power;
@@ -66,6 +67,8 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<OsString>,
     },
+    /// Mount the archive at `archive.mount.point` (foreground; for a service).
+    Mount,
     /// Inspect configuration.
     #[command(subcommand)]
     Config(ConfigCmd),
@@ -141,12 +144,12 @@ fn real_main() -> Result<ExitCode> {
         Cmd::Init => {
             let cfg = load()?;
             let host = config_file::host(&cfg);
-            restic(cfg.backup()?, &host).init()?;
+            restic(&cfg, &host)?.init()?;
         }
         Cmd::Restic { host, args } => {
             let cfg = load()?;
             let host = host.unwrap_or_else(|| config_file::host(&cfg));
-            let status = restic(cfg.backup()?, &host).command().args(args).status()?;
+            let status = restic(&cfg, &host)?.command().args(args).status()?;
             return Ok(ExitCode::from(
                 u8::try_from(status.code().unwrap_or(1)).unwrap_or(1),
             ));
@@ -164,13 +167,22 @@ fn real_main() -> Result<ExitCode> {
                 ExitCode::FAILURE
             });
         }
+        Cmd::Mount => {
+            let cfg = load()?;
+            let a = cfg.archive()?;
+            let m = a
+                .mount
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("no [archive.mount] in config"))?;
+            mount::run(a, m, &paths::cache_dir().join("rclone"))?;
+        }
         Cmd::Config(ConfigCmd::Show) => print!("{}", toml::to_string_pretty(&load()?)?),
         Cmd::Backup(BackupCmd::Run { dry_run }) => {
             let cfg = load()?;
             let host = config_file::host(&cfg);
             let _awake = KeepAwake::start();
             let b = cfg.backup()?;
-            let run = backup::run(b, &restic(b, &host), &state, &clock, dry_run)?;
+            let run = backup::run(b, &restic(&cfg, &host)?, &state, &clock, dry_run)?;
             if !dry_run
                 && let Some(text) = backup::alert(
                     &run,
@@ -186,11 +198,8 @@ fn real_main() -> Result<ExitCode> {
         Cmd::Backup(BackupCmd::Restore { host, snapshot }) => {
             let cfg = load()?;
             let host = host.unwrap_or_else(|| config_file::host(&cfg));
-            let target = restore::interactive(
-                &restic(cfg.backup()?, &host),
-                snapshot,
-                &paths::downloads_dir(),
-            )?;
+            let target =
+                restore::interactive(&restic(&cfg, &host)?, snapshot, &paths::downloads_dir())?;
             println!("restored into {}", target.display());
         }
         Cmd::Archive(ArchiveCmd::Run) => {
@@ -264,9 +273,15 @@ fn finish(run: &Run) -> Result<ExitCode> {
     })
 }
 
-/// This machine's restic adapter; the canary lives in the state dir.
-fn restic<'a>(cfg: &'a cloudy_core::config::BackupConfig, host: &'a Host) -> Restic<'a> {
-    Restic::new(cfg, host, paths::state_dir().join("canary"))
+/// The restic adapter for `host`: canary in the state dir, archive mount
+/// never backed up.
+fn restic<'a>(cfg: &'a cloudy_core::config::Config, host: &'a Host) -> Result<Restic<'a>> {
+    let mount = cfg
+        .archive
+        .as_ref()
+        .and_then(|a| a.mount.as_ref())
+        .map(|m| PathBuf::from(m.point.clone()));
+    Ok(Restic::new(cfg.backup()?, host, paths::state_dir().join("canary")).skipping(mount))
 }
 
 fn health(cfg: &cloudy_core::config::Config, st: &State, now: u64) -> (bool, Vec<String>) {

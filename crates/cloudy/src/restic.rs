@@ -35,11 +35,23 @@ pub struct Restic<'a> {
     host: &'a Host,
     /// Rewritten before each backup; the restore test reads it back.
     canary: PathBuf,
+    /// Never backed up, whatever the config says (the archive mount).
+    skip: Vec<PathBuf>,
 }
 
 impl<'a> Restic<'a> {
     pub const fn new(cfg: &'a BackupConfig, host: &'a Host, canary: PathBuf) -> Self {
-        Self { cfg, host, canary }
+        Self {
+            cfg,
+            host,
+            canary,
+            skip: Vec::new(),
+        }
+    }
+
+    pub fn skipping(mut self, paths: impl IntoIterator<Item = PathBuf>) -> Self {
+        self.skip.extend(paths);
+        self
     }
 
     /// `restic` with repository, rclone args and password preset.
@@ -169,7 +181,12 @@ impl Snapshots for Restic<'_> {
         }
         // Kept until restic exits.
         let mut found = tempfile::NamedTempFile::new().map_err(io_err("temp exclude file"))?;
-        let found_patterns = marker_excludes(&b.paths, &b.exclude_markers);
+        let mut found_patterns = marker_excludes(&b.paths, &b.exclude_markers);
+        found_patterns.extend(
+            self.skip
+                .iter()
+                .map(|p| escape_pattern(&p.to_string_lossy())),
+        );
         if !found_patterns.is_empty() {
             for p in &found_patterns {
                 writeln!(found, "{p}").map_err(io_err("write temp exclude file"))?;

@@ -26,6 +26,9 @@ pub struct Entry {
     /// The local file duplicated content already at `dest`.
     #[serde(default)]
     pub dedup: bool,
+    /// A whole folder; `sha256` is its tree hash (ADR-0015).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub folder: bool,
 }
 
 impl Entry {
@@ -91,6 +94,14 @@ impl Manifest {
         self.by_dest.get(dest)
     }
 
+    /// The first entry that put content at `dest`.
+    pub fn entry_at(&self, dest: &ArchivePath) -> Option<&Entry> {
+        let sha = self.by_dest.get(dest)?;
+        self.entries
+            .iter()
+            .find(|e| &e.dest == dest && &e.sha256 == sha)
+    }
+
     /// Entries whose source name or archive path contains `query`
     /// (case-insensitive).
     pub fn find(&self, query: &str) -> Vec<&Entry> {
@@ -122,6 +133,7 @@ mod tests {
             sha256: s,
             size: 1,
             dedup: false,
+            folder: false,
         }
     }
 

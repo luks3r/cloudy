@@ -164,6 +164,7 @@ mod tests {
             sha256: "01".repeat(32).parse().unwrap(),
             size: 1,
             dedup: false,
+            folder: false,
         };
         let held = s.lock().unwrap();
         s.append_journal(&held, &id, &e).unwrap();

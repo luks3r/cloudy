@@ -1,5 +1,5 @@
-//! Archive use cases (ADR-0006): move settled top-level files from source
-//! dirs into the store as `<Category>/<YYYY-MM>/<name>`.
+//! Archive use cases (ADR-0006): move settled top-level files and folders
+//! (ADR-0015) from source dirs into the store as `<Category>/<YYYY-MM>/<name>`.
 //!
 //! Invariant: a local file reaches the OS trash only after its remote copy
 //! compared equal, the planned version was claimed and its manifest entry
@@ -37,6 +37,8 @@ pub const CLAIM_DIR_PREFIX: &str = ".cloudy-claim-";
 pub struct Item {
     pub src: PathBuf,
     pub size: u64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub folder: bool,
     #[serde(flatten)]
     pub action: Action,
     /// Identity at scan time; `None` unless the item is acted on.
@@ -100,10 +102,12 @@ struct Planner<'a, L> {
 
 impl<L: LocalFiles> Planner<'_, L> {
     fn entry(&mut self, e: Scanned) -> Result<Option<Item>, Error> {
+        let folder = matches!(e.kind, EntryKind::Dir { .. });
         let item = |action| {
             Some(Item {
                 src: e.path.clone(),
                 size: e.size,
+                folder,
                 action,
                 fingerprint: None,
             })
@@ -130,11 +134,15 @@ impl<L: LocalFiles> Planner<'_, L> {
             Decision::Archive { min_age } => min_age,
         };
         match e.kind {
-            EntryKind::Dir => return Ok(skip("directory (not supported yet)")),
+            EntryKind::Dir {
+                only_regular: false,
+                ..
+            } => return Ok(skip("folder holds symlinks, special or unreadable files")),
+            EntryKind::Dir { files: 0, .. } => return Ok(skip("folder without files")),
             EntryKind::Other => return Ok(skip("not a regular file")),
-            EntryKind::File => {}
+            EntryKind::Dir { .. } | EntryKind::File => {}
         }
-        if e.size == 0 {
+        if e.size == 0 && !folder {
             return Ok(skip("empty file"));
         }
         if self
@@ -164,7 +172,12 @@ impl<L: LocalFiles> Planner<'_, L> {
             Some(dest) => Action::Dedup { dest, sha256 },
             None => {
                 let month = category::year_month(e.born.unwrap_or(e.modified));
-                let base = [category::category(name), month.as_str()];
+                let cat = if folder {
+                    category::FOLDERS
+                } else {
+                    category::category(name)
+                };
+                let base = [cat, month.as_str()];
                 let mut dest = ArchivePath::from_segments(base.into_iter().chain([name]))?;
                 // Same path, different content: keep the name, add a hash dir.
                 if self.planned_dest.contains(&dest) || self.known.sha_at(&dest).is_some() {
@@ -180,6 +193,7 @@ impl<L: LocalFiles> Planner<'_, L> {
         Ok(Some(Item {
             src: e.path,
             size: e.size,
+            folder,
             action,
             fingerprint: Some(e.fingerprint),
         }))
@@ -330,7 +344,7 @@ where
                 // Uploaded bytes count toward the quota even if the commit refuses.
                 t.uploaded += item.size;
                 have.insert(dest.clone());
-                if commit.commit(proof, dest, item.size, false, &mut known, &mut t)? {
+                if commit.commit(proof, dest, item, false, &mut known, &mut t)? {
                     t.archived += 1;
                 }
             }
@@ -348,7 +362,7 @@ where
         // The manifest may be stale (remote object deleted): check the real copy.
         match verify(p.store, &item.src, fp, dest, *sha256) {
             Ok(Some(proof)) => {
-                if commit.commit(proof, dest, item.size, true, &mut known, &mut t)? {
+                if commit.commit(proof, dest, item, true, &mut known, &mut t)? {
                     t.deduped += 1;
                 }
             }
@@ -459,12 +473,13 @@ impl<L: LocalFiles, St: StateStore, C: Clock> Committer<'_, L, St, C> {
         &mut self,
         proof: Verified,
         dest: &ArchivePath,
-        size: u64,
+        item: &Item,
         dedup: bool,
         known: &mut Manifest,
         t: &mut Tally,
     ) -> Result<bool, Error> {
         let src = proof.src().to_path_buf();
+        let size = item.size;
         let claim = match self.files.claim(&proof) {
             Ok(Some(c)) => c,
             Ok(None) => {
@@ -484,6 +499,7 @@ impl<L: LocalFiles, St: StateStore, C: Clock> Committer<'_, L, St, C> {
             sha256: *proof.sha256(),
             size,
             dedup,
+            folder: item.folder,
         };
         if let Err(source) = self.state.append_journal(self.guard, self.id, &entry) {
             self.files
@@ -504,8 +520,8 @@ impl<L: LocalFiles, St: StateStore, C: Clock> Committer<'_, L, St, C> {
     }
 }
 
-/// Download `dest` into `to_dir`, checked against the manifest hash; never
-/// replaces an existing file.
+/// Download `dest` (file or folder) into `to_dir`, checked against the
+/// manifest hash; never replaces anything existing.
 pub fn get<S: ArchiveStore, L: LocalFiles>(
     store: &S,
     files: &L,
@@ -513,13 +529,14 @@ pub fn get<S: ArchiveStore, L: LocalFiles>(
     dest: &ArchivePath,
     to_dir: &Path,
 ) -> Result<PathBuf, Error> {
-    let expected = *known.sha_at(dest).ok_or_else(|| {
+    let entry = known.entry_at(dest).ok_or_else(|| {
         Error::Other(format!(
             "`{dest}` not in manifest; use `cloudy archive find`"
         ))
     })?;
+    let (expected, folder) = (entry.sha256, entry.folder);
     files.receive(to_dir, dest.file_name(), &mut |tmp| {
-        store.download(dest, tmp)?;
+        store.download(dest, tmp, folder)?;
         let got = files.sha256(tmp).ctx(|| "hash download".into())?;
         if got == expected {
             Ok(())
@@ -582,6 +599,7 @@ mod tests {
                 size: size as u64,
                 mtime: (0, 0),
                 ctime: (0, 0),
+                tree: None,
             }
         }
     }
@@ -604,7 +622,16 @@ mod tests {
                 .iter()
                 .map(|(p, b)| scanned(p, b.len(), EntryKind::File))
                 .collect();
-            v.extend(self.dirs.iter().map(|p| scanned(p, 0, EntryKind::Dir)));
+            v.extend(self.dirs.iter().map(|p| {
+                scanned(
+                    p,
+                    0,
+                    EntryKind::Dir {
+                        files: 0,
+                        only_regular: true,
+                    },
+                )
+            }));
             Ok(v)
         }
         fn contains(&self, _: &Path, _: &RelPath) -> bool {
@@ -695,7 +722,7 @@ mod tests {
                 },
             )
         }
-        fn download(&self, _: &ArchivePath, _: &Path) -> Result<(), StoreError> {
+        fn download(&self, _: &ArchivePath, _: &Path, _: bool) -> Result<(), StoreError> {
             Ok(())
         }
         fn mirrors(&self) -> Result<Vec<String>, StoreError> {
@@ -825,6 +852,20 @@ mod tests {
     }
 
     #[test]
+    fn plan_skips_folders_without_files() {
+        let mut files = Files::with(&[]);
+        files.dirs.push(PathBuf::from("/src/empty-dir"));
+        let items = plan(&cfg(), &files, &Manifest::default(), NOW).unwrap();
+        assert!(items[0].folder);
+        assert_eq!(
+            items[0].action,
+            Action::Skip {
+                reason: "folder without files".into()
+            }
+        );
+    }
+
+    #[test]
     fn plan_disambiguates_taken_dest() {
         let files = Files::with(&[("a.pdf", "new")]);
         let first = plan(&cfg(), &files, &Manifest::default(), NOW).unwrap();
@@ -839,6 +880,7 @@ mod tests {
             sha256: sha_of(b"other"),
             size: 1,
             dedup: false,
+            folder: false,
         };
         let known = Manifest::from_documents([taken.to_line().as_str()]);
         let again = plan(&cfg(), &files, &known, NOW).unwrap();

@@ -61,15 +61,17 @@ pub enum StoreError {
 }
 
 /// The archive file store (ADR-0006). Encryption is the adapter's business.
+/// An archived item is a file or a whole folder (ADR-0015).
 pub trait ArchiveStore {
     /// The archive's id; doubles as the key check. With `create`, an empty
     /// archive is initialized; without, it yields `None`.
     fn identify(&self, create: bool) -> Result<Option<ArchiveId>, StoreError>;
-    /// Upload; never overwrites a different existing object.
+    /// Upload a file or folder; never overwrites a different existing object.
     fn upload(&self, local: &Path, dest: &ArchivePath) -> Result<(), StoreError>;
-    /// Compare content (names may differ: dedup).
+    /// Compare content (names may differ: dedup). A folder matches when
+    /// every local file has an equal copy under `dest`.
     fn compare(&self, local: &Path, dest: &ArchivePath) -> Result<Comparison, StoreError>;
-    fn download(&self, dest: &ArchivePath, local: &Path) -> Result<(), StoreError>;
+    fn download(&self, dest: &ArchivePath, local: &Path, folder: bool) -> Result<(), StoreError>;
     /// Every machine's manifest mirror, one document each.
     fn mirrors(&self) -> Result<Vec<String>, StoreError>;
     fn put_mirror(&self, writer: &WriterId, jsonl: &str) -> Result<(), StoreError>;
@@ -80,12 +82,19 @@ pub trait ArchiveStore {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntryKind {
     File,
-    Dir,
+    Dir {
+        /// Regular files anywhere inside.
+        files: u64,
+        /// Nothing inside but regular files and folders (no symlink,
+        /// device, socket or unreadable entry).
+        only_regular: bool,
+    },
     Other,
 }
 
 /// File identity and version as of a scan. Any content or metadata write
-/// changes it (ctime cannot be set by users).
+/// changes it (ctime cannot be set by users). For a folder, `tree` digests
+/// the same fields of everything inside, so any change below shows too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Fingerprint {
     pub dev: u64,
@@ -93,14 +102,24 @@ pub struct Fingerprint {
     pub size: u64,
     pub mtime: (i64, i64),
     pub ctime: (i64, i64),
+    pub tree: Option<Sha256>,
 }
 
 impl Fingerprint {
-    /// Same inode and content state; ctime is ignored because a rename
-    /// (the claim itself) bumps it.
+    /// Same inode and content state; the top entry's ctime is ignored
+    /// because a rename (the claim itself) bumps it. Entries inside a folder
+    /// keep theirs, so `tree` compares them in full.
     pub fn same_version(&self, other: &Self) -> bool {
-        (self.dev, self.ino, self.size, self.mtime)
-            == (other.dev, other.ino, other.size, other.mtime)
+        match (self.tree, other.tree) {
+            // A moved folder's own times may change (its `..` entry);
+            // what it holds is in `tree`.
+            (Some(a), Some(b)) => (self.dev, self.ino, a) == (other.dev, other.ino, b),
+            (None, None) => {
+                (self.dev, self.ino, self.size, self.mtime)
+                    == (other.dev, other.ino, other.size, other.mtime)
+            }
+            (Some(_), None) | (None, Some(_)) => false,
+        }
     }
 }
 

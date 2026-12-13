@@ -1,5 +1,6 @@
 //! Source directories on the local disk (`LocalFiles`): scanning, hashing
-//! and the claim/trash protocol of ADR-0006.
+//! and the claim/trash protocol of ADR-0006, for files and whole folders
+//! (ADR-0015: tree fingerprint and tree hash).
 
 use std::{
     fs,
@@ -19,7 +20,8 @@ use sha2::Digest;
 
 pub struct LocalFs;
 
-/// A file moved out of its source path into its own `.cloudy-claim-*` dir.
+/// A file or folder moved out of its source path into its own
+/// `.cloudy-claim-*` dir.
 #[derive(Debug)]
 pub struct Claimed {
     dir: PathBuf,
@@ -33,7 +35,106 @@ fn fingerprint(m: &fs::Metadata) -> Fingerprint {
         size: m.size(),
         mtime: (m.mtime(), m.mtime_nsec()),
         ctime: (m.ctime(), m.ctime_nsec()),
+        tree: None,
     }
+}
+
+/// Everything below a folder, in path order.
+struct Tree {
+    /// Regular files: relative path and absolute path.
+    files: Vec<(String, PathBuf)>,
+    only_regular: bool,
+    bytes: u64,
+    newest_mtime: u64,
+    /// Identity and version of every entry inside (with ctime).
+    digest: Sha256,
+}
+
+fn walk(root: &Path) -> io::Result<Tree> {
+    let mut entries: Vec<(String, fs::Metadata, PathBuf)> = Vec::new();
+    let mut only_regular = true;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(read) = fs::read_dir(&dir) else {
+            only_regular = false;
+            continue;
+        };
+        for e in read {
+            let Ok(e) = e else {
+                only_regular = false;
+                continue;
+            };
+            let path = e.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                only_regular = false;
+                continue;
+            };
+            let rel = path
+                .strip_prefix(root)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if meta.is_dir() {
+                stack.push(path.clone());
+            } else if !meta.is_file() {
+                only_regular = false;
+            }
+            entries.push((rel, meta, path));
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut h = sha2::Sha256::new();
+    let (mut files, mut bytes, mut newest) = (Vec::new(), 0, 0);
+    for (rel, m, path) in entries {
+        let kind = if m.is_dir() {
+            'd'
+        } else if m.is_file() {
+            'f'
+        } else {
+            'o'
+        };
+        h.update(format!(
+            "{rel}\0{kind} {} {} {} {}.{} {}.{}\n",
+            m.dev(),
+            m.ino(),
+            m.size(),
+            m.mtime(),
+            m.mtime_nsec(),
+            m.ctime(),
+            m.ctime_nsec()
+        ));
+        newest = newest.max(m.modified().map_or(0, secs));
+        if m.is_file() {
+            bytes += m.size();
+            files.push((rel, path));
+        }
+    }
+    Ok(Tree {
+        files,
+        only_regular,
+        bytes,
+        newest_mtime: newest,
+        digest: Sha256::from_bytes(h.finalize().into()),
+    })
+}
+
+/// A folder's content hash: SHA-256 over `<relative path>\0<file sha256>\n`
+/// for every file in path order. Equal trees hash equal wherever they are.
+fn tree_hash(tree: &Tree) -> io::Result<Sha256> {
+    let mut h = sha2::Sha256::new();
+    for (rel, path) in &tree.files {
+        h.update(format!("{rel}\0{}\n", hash(path)?));
+    }
+    Ok(Sha256::from_bytes(h.finalize().into()))
+}
+
+/// Fingerprint of whatever is at `path` now; folders include their tree.
+fn current(path: &Path) -> io::Result<Fingerprint> {
+    let meta = fs::symlink_metadata(path)?;
+    let mut fp = fingerprint(&meta);
+    if meta.is_dir() {
+        fp.tree = Some(walk(path)?.digest);
+    }
+    Ok(fp)
 }
 
 fn secs(t: SystemTime) -> u64 {
@@ -60,6 +161,20 @@ fn other(msg: String) -> io::Error {
 impl Claimed {
     /// Put back at `src` without replacing anything that appeared there.
     fn restore(self, src: &Path) -> io::Result<()> {
+        if self.path.is_dir() {
+            // No hard links for folders. rename would replace only an empty
+            // folder created in the instant between check and rename.
+            if src.symlink_metadata().is_ok() {
+                return Err(other(format!(
+                    "{} reappeared; claimed folder left at {}",
+                    src.display(),
+                    self.path.display()
+                )));
+            }
+            fs::rename(&self.path, src)?;
+            let _ = fs::remove_dir(&self.dir);
+            return Ok(());
+        }
         fs::hard_link(&self.path, src).map_err(|e| {
             other(format!(
                 "{} reappeared ({e}); claimed file left at {}",
@@ -88,21 +203,40 @@ impl LocalFiles for LocalFs {
                 Err(err) => return Err(err),
             };
             let ft = meta.file_type();
-            out.push(Scanned {
-                name: e.file_name().to_str().map(String::from),
-                kind: if ft.is_file() {
-                    EntryKind::File
-                } else if ft.is_dir() {
-                    EntryKind::Dir
-                } else {
-                    EntryKind::Other
-                },
-                size: meta.len(),
-                born: meta.created().ok().map(secs),
-                modified: meta.modified().map_or(0, secs),
-                fingerprint: fingerprint(&meta),
-                path,
-            });
+            let name = e.file_name().to_str().map(String::from);
+            let mut fp = fingerprint(&meta);
+            let scanned = if ft.is_dir() {
+                // Settled by its newest entry; filed by that month too.
+                let tree = walk(&path)?;
+                fp.tree = Some(tree.digest);
+                Scanned {
+                    name,
+                    kind: EntryKind::Dir {
+                        files: tree.files.len() as u64,
+                        only_regular: tree.only_regular,
+                    },
+                    size: tree.bytes,
+                    born: None,
+                    modified: tree.newest_mtime.max(meta.modified().map_or(0, secs)),
+                    fingerprint: fp,
+                    path,
+                }
+            } else {
+                Scanned {
+                    name,
+                    kind: if ft.is_file() {
+                        EntryKind::File
+                    } else {
+                        EntryKind::Other
+                    },
+                    size: meta.len(),
+                    born: meta.created().ok().map(secs),
+                    modified: meta.modified().map_or(0, secs),
+                    fingerprint: fp,
+                    path,
+                }
+            };
+            out.push(scanned);
         }
         Ok(out)
     }
@@ -112,11 +246,15 @@ impl LocalFiles for LocalFs {
     }
 
     fn sha256(&self, path: &Path) -> io::Result<Sha256> {
-        hash(path)
+        if fs::symlink_metadata(path)?.is_dir() {
+            tree_hash(&walk(path)?)
+        } else {
+            hash(path)
+        }
     }
 
     fn unchanged(&self, path: &Path, fp: &Fingerprint) -> bool {
-        fs::symlink_metadata(path).is_ok_and(|m| fingerprint(&m) == *fp)
+        current(path).is_ok_and(|now| now == *fp)
     }
 
     /// Atomic rename into a fresh exclusive dir on the same filesystem, then
@@ -139,10 +277,13 @@ impl LocalFiles for LocalFs {
             let _ = fs::remove_dir(&claimed.dir);
             return Err(e);
         }
-        let now = fingerprint(&fs::symlink_metadata(&claimed.path)?);
-        // Hash too: same_version ignores ctime, so a same-size write with
-        // mtime restored would otherwise pass.
-        if now.same_version(file.fingerprint()) && hash(&claimed.path)? == *file.sha256() {
+        let now = current(&claimed.path)?;
+        // Files: hash too, since same_version ignores ctime and a same-size
+        // write with mtime restored would otherwise pass. Folders: `tree`
+        // keeps every inner ctime, so any write inside already shows.
+        let same = now.same_version(file.fingerprint())
+            && (now.tree.is_some() || hash(&claimed.path)? == *file.sha256());
+        if same {
             return Ok(Some(claimed));
         }
         claimed.restore(src)?;
@@ -189,8 +330,18 @@ impl LocalFiles for LocalFs {
             .map_err(io("create temp dir".into()))?;
         let tmp = tmp_dir.path().join(name);
         fill(&tmp)?;
-        // hard_link fails if target appeared meanwhile; rename would replace it.
-        fs::hard_link(&tmp, &target).map_err(io(format!("publish {}", target.display())))?;
+        let publish = io(format!("publish {}", target.display()));
+        if tmp.is_dir() {
+            // No hard links for folders; rename could replace only an empty
+            // folder made in the instant since the check above.
+            if target.symlink_metadata().is_ok() {
+                return Err(Error::Other(format!("{} already exists", target.display())));
+            }
+            fs::rename(&tmp, &target).map_err(publish)?;
+        } else {
+            // hard_link fails if target appeared meanwhile; rename would replace it.
+            fs::hard_link(&tmp, &target).map_err(publish)?;
+        }
         Ok(target)
     }
 }
@@ -215,6 +366,7 @@ mod tests {
         archive::{self, Action},
         manifest::Manifest,
         ports::ArchiveStore,
+        types::ArchivePath,
     };
 
     use super::*;
@@ -320,6 +472,119 @@ mod tests {
         fs::write(&src, "new").unwrap();
         assert!(LocalFs.restore(c, &src).is_err());
         assert_eq!(fs::read_to_string(&src).unwrap(), "new");
+    }
+
+    /// A verified folder `name` with two files, via a real local store.
+    fn verified_folder(d: &Path, name: &str) -> (Verified, PathBuf, ArchivePath) {
+        let src = d.join(name);
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::write(src.join("a.txt"), "aa").unwrap();
+        fs::write(src.join("sub/b.txt"), "bb").unwrap();
+        let remote = d.join("remote");
+        let (cfg, store) = (test_cfg(&remote, true), test_store(&remote, true));
+        let items = archive::plan(&cfg, &LocalFs, &Manifest::default(), u64::MAX).unwrap();
+        let item = items.into_iter().find(|i| i.src == src).unwrap();
+        assert!(item.folder);
+        let Action::Archive { dest, .. } = &item.action else {
+            panic!("{item:?}")
+        };
+        assert!(dest.as_str().starts_with("Folders/"), "{dest}");
+        store.upload(&src, dest).unwrap();
+        let dest = dest.clone();
+        (
+            archive::verify_item(&store, &item).unwrap().unwrap(),
+            src,
+            dest,
+        )
+    }
+
+    #[test]
+    fn folder_claim_takes_verified_tree_and_restores() {
+        let d = tempfile::tempdir().unwrap();
+        let (v, src, _) = verified_folder(d.path(), "proj");
+        let c = LocalFs
+            .claim(&v)
+            .unwrap()
+            .expect("unchanged tree is claimed");
+        assert!(!src.exists());
+        assert_eq!(fs::read_to_string(c.path.join("sub/b.txt")).unwrap(), "bb");
+        LocalFs.restore(c, &src).unwrap();
+        assert_eq!(fs::read_to_string(src.join("sub/b.txt")).unwrap(), "bb");
+        assert!(no_claim_dirs(d.path()));
+    }
+
+    #[test]
+    fn folder_claim_refuses_any_change_inside() {
+        let d = tempfile::tempdir().unwrap();
+        let (v, src, _) = verified_folder(d.path(), "proj");
+        // Same size, mtime restored: only ctime tells.
+        let f = src.join("sub/b.txt");
+        let mtime = fs::metadata(&f).unwrap().modified().unwrap();
+        fs::write(&f, "BB").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&f)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        assert!(LocalFs.claim(&v).unwrap().is_none());
+        assert_eq!(fs::read_to_string(&f).unwrap(), "BB");
+        assert!(no_claim_dirs(d.path()));
+
+        // A new file inside.
+        let d = tempfile::tempdir().unwrap();
+        let (v, src, _) = verified_folder(d.path(), "proj");
+        fs::write(src.join("late.txt"), "x").unwrap();
+        assert!(LocalFs.claim(&v).unwrap().is_none());
+        assert!(src.join("late.txt").exists());
+    }
+
+    #[test]
+    fn folder_restore_never_clobbers() {
+        let d = tempfile::tempdir().unwrap();
+        let (v, src, _) = verified_folder(d.path(), "proj");
+        let c = LocalFs.claim(&v).unwrap().unwrap();
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("new.txt"), "new").unwrap();
+        assert!(LocalFs.restore(c, &src).is_err());
+        assert!(src.join("new.txt").exists());
+    }
+
+    #[test]
+    fn folder_with_symlink_is_skipped() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("app");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("a"), "a").unwrap();
+        std::os::unix::fs::symlink("a", src.join("link")).unwrap();
+        let cfg = test_cfg(&d.path().join("remote"), true);
+        let items = archive::plan(&cfg, &LocalFs, &Manifest::default(), u64::MAX).unwrap();
+        let item = items.into_iter().find(|i| i.src == src).unwrap();
+        assert!(matches!(&item.action, Action::Skip { reason } if reason.contains("symlinks")));
+    }
+
+    #[test]
+    fn get_downloads_a_folder_checked_by_tree_hash() {
+        let d = tempfile::tempdir().unwrap();
+        let (v, src, dest) = verified_folder(d.path(), "proj");
+        let e = cloudy_core::manifest::Entry {
+            archived_at: 0,
+            host: "h".into(),
+            source: src.clone(),
+            dest: dest.clone(),
+            sha256: *v.sha256(),
+            size: 4,
+            dedup: false,
+            folder: true,
+        };
+        let known = Manifest::from_documents([e.to_line().as_str()]);
+        let store = test_store(&d.path().join("remote"), true);
+        let out = d.path().join("out");
+        fs::create_dir(&out).unwrap();
+        let got = archive::get(&store, &LocalFs, &known, &dest, &out).unwrap();
+        assert_eq!(fs::read_to_string(got.join("sub/b.txt")).unwrap(), "bb");
+        // A second get refuses to replace it.
+        assert!(archive::get(&store, &LocalFs, &known, &dest, &out).is_err());
     }
 
     #[test]

@@ -21,6 +21,7 @@ Autonomous personal data management across devices and remotes: backup, archive,
 - Organization: optional, `organize` (Python) integration.
 - Search: catalog-based, no hydration needed.
 - Disaster recovery: rebuild from remotes + recovery kit.
+- Targets: several backup repos and archive destinations; rclone providers (Drive, Proton, Nextcloud, S3) and app services (Immich). ADR-0016.
 
 ## Phases
 1. Archive: Downloads → encrypted Google Drive, dedup, trash after verify. ✓ (files + folders)
@@ -29,6 +30,7 @@ Autonomous personal data management across devices and remotes: backup, archive,
 4. Proton Drive profile.
 5. Hydration: `cloudy mount` (rclone mount / nfsmount) ✓; organize integration; catalog, search.
 6. macOS native hydration.
+7. Several targets (second backup copy, second archive destination); Nextcloud profile; Immich for photos. ADR-0016.
 
 ## Constraints
 - Zero cost. No paid accounts (incl. Apple Developer).

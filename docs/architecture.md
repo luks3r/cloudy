@@ -74,3 +74,4 @@ state: ~/.local/state/cloudy/{state.json, lock, writer-id, canary, archive-<id>.
 ## Next
 - Stale-file handling for rule-skipped entries (organize-style move to a local folder, or trash; needs its own ADR) + desktop notification.
 - Proton Drive profile tuning.
+- Several targets and app services (Immich): direction in ADR-0016.

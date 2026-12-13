@@ -20,7 +20,7 @@ Pre-alpha, single user. Results over polish.
 - ADR = current decision, not law. User request conflicts with ADR → do it, mark ADR `superseded`, add new ADR, say so in reply.
 - Architecture change → update `docs/architecture.md` + ADR in same commit.
 - One fact, one place. Link, don't repeat. Docs terse; no prose padding.
-- Provider quirks are data (`remote::Profile`), not new trait impls. See ADR-0001.
+- Provider quirks are data (`remote::Profile`), not new trait impls. See ADR-0001. New service kind (non-rclone, e.g. Immich) = new port + adapter, ADR-0016.
 - App stays Nix-agnostic: Nix generates config, app reads it. See ADR-0003.
 - Never delete user data or remote snapshots without explicit user request.
 - Archive invariant: local file goes to OS trash only after remote verify + manifest fsync (ADR-0006), enforced by `ports::Verified` / `ports::Recorded`; never add a public constructor for them. Archive encryption stays on by default.

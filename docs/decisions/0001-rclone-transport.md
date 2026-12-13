@@ -1,6 +1,6 @@
 # 0001 rclone is the transport for all remotes
 
-Status: accepted
+Status: accepted (extended by 0016: services beyond rclone)
 
 Context: Targets are Google Drive (primary) and Proton Drive (secondary). Native clients mean OAuth, chunking, pacing, reverse-engineered Proton API.
 

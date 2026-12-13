@@ -23,11 +23,11 @@ Autonomous personal data management across devices and remotes: backup, archive,
 - Disaster recovery: rebuild from remotes + recovery kit.
 
 ## Phases
-1. Archive: Downloads → encrypted Google Drive, dedup, trash after verify. ← current
-2. Backup: restic over rclone to Google Drive (scaffold exists).
+1. Archive: Downloads → encrypted Google Drive, dedup, trash after verify. ✓ (files + folders)
+2. Backup: restic over rclone to Google Drive, upkeep, alerts, restore. ✓ ← hardening in daily use
 3. macOS TCC wrapper app (stable identity for Downloads/Documents access). ✓ ADR-0008
 4. Proton Drive profile.
-5. Linux hydration (read-only rclone mount); organize integration; catalog, search.
+5. Hydration: `cloudy mount` (rclone mount / nfsmount) ✓; organize integration; catalog, search.
 6. macOS native hydration.
 
 ## Constraints

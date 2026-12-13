@@ -92,9 +92,14 @@ pub struct Maintenance {
 #[derive(Debug, Clone)]
 pub struct ArchiveConfig {
     pub remote: Remote,
-    /// Folder inside the remote.
+    /// Folder inside the remote; with encryption, it holds the crypt.
     pub path: RemoteDir,
     pub encryption: Encryption,
+    /// Folder inside the archive for cloudy's files and `.cloudy/`; the rest
+    /// of the archive stays the user's (e.g. a mounted `~/Archive`).
+    pub prefix: Option<RelPath>,
+    /// Mount the whole archive here (`cloudy mount`); never backed up.
+    pub mount: Option<MountConfig>,
     /// Directories whose top-level entries get archived.
     pub sources: NonEmpty<AbsPath>,
     /// Entries younger than this (max of birth time and mtime) stay local.
@@ -108,11 +113,22 @@ pub struct ArchiveConfig {
 /// Archive encryption (ADR-0006). On by default; turning it off is explicit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Encryption {
-    /// rclone crypt; the command prints the password.
+    /// rclone crypt; the commands print the password and the optional salt
+    /// (crypt `password2`).
     Crypt {
         password_command: ShellCommand,
+        salt_command: Option<ShellCommand>,
     },
     Plain,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MountConfig {
+    pub point: AbsPath,
+    /// Local cache for opened files (rclone `--vfs-cache-max-size`).
+    #[serde(default = "default_cache_max_size")]
+    pub cache_max_size: String,
 }
 
 // --- TOML shape -----------------------------------------------------------------
@@ -170,6 +186,12 @@ struct RawArchive {
     encrypt: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     password_command: Option<ShellCommand>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    salt_command: Option<ShellCommand>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prefix: Option<RelPath>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mount: Option<MountConfig>,
     sources: NonEmpty<AbsPath>,
     #[serde(default = "default_min_age_days")]
     min_age_days: Days,
@@ -193,6 +215,9 @@ fn default_check_subset() -> String {
 }
 fn default_alert_after() -> Days {
     Days(2)
+}
+fn default_cache_max_size() -> String {
+    "20G".into()
 }
 fn default_archive_path() -> RemoteDir {
     RemoteDir::archive_default()
@@ -252,12 +277,22 @@ impl TryFrom<RawConfig> for Config {
             .clone()
             .map(|a| {
                 let encryption = match (a.encrypt, a.password_command) {
-                    (true, Some(password_command)) => Encryption::Crypt { password_command },
+                    (true, Some(password_command)) => Encryption::Crypt {
+                        password_command,
+                        salt_command: a.salt_command,
+                    },
                     (true, None) => {
                         return Err(Invalid::new(
                             "archive",
                             "encrypt = true",
                             "needs archive.password_command (or encrypt = false)",
+                        ));
+                    }
+                    (false, _) if a.salt_command.is_some() => {
+                        return Err(Invalid::new(
+                            "archive",
+                            "salt_command",
+                            "only applies with encrypt = true",
                         ));
                     }
                     (false, _) => Encryption::Plain,
@@ -266,6 +301,8 @@ impl TryFrom<RawConfig> for Config {
                     remote: remote(&a.remote)?,
                     path: a.path,
                     encryption,
+                    prefix: a.prefix,
+                    mount: a.mount,
                     sources: a.sources,
                     min_age_days: a.min_age_days,
                     partial_suffixes: a.partial_suffixes,
@@ -305,15 +342,21 @@ impl From<Config> for RawConfig {
                 alert_after_days: b.maintenance.alert_after_days,
             }),
             archive: c.archive.map(|a| {
-                let (encrypt, password_command) = match a.encryption {
-                    Encryption::Crypt { password_command } => (true, Some(password_command)),
-                    Encryption::Plain => (false, None),
+                let (encrypt, password_command, salt_command) = match a.encryption {
+                    Encryption::Crypt {
+                        password_command,
+                        salt_command,
+                    } => (true, Some(password_command), salt_command),
+                    Encryption::Plain => (false, None, None),
                 };
                 RawArchive {
                     remote: a.remote.key,
                     path: a.path,
                     encrypt,
                     password_command,
+                    salt_command,
+                    prefix: a.prefix,
+                    mount: a.mount,
                     sources: a.sources,
                     min_age_days: a.min_age_days,
                     partial_suffixes: a.partial_suffixes,

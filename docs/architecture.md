@@ -12,10 +12,12 @@ systemd timer / launchd StartCalendarInterval per job ──▶ cloudy {archive,
 
 archive: lock ─▶ quota check ─▶ identify (.cloudy/archive-id) ─▶ plan (rules, age,
          category, fingerprint, sha256, dedup vs manifest; orphaned claims reported)
-         ─▶ rclone copyto --immutable ─▶ :crypt over gdrive:Archive
+         ─▶ rclone copyto --immutable ─▶ :crypt over gdrive:<path>, under <prefix>/ (ADR-0013)
          ─▶ cryptcheck = Verified ─▶ claim (rename + identity) ─▶ journal append+fsync
          = Recorded ─▶ OS trash
          ─▶ mirror journal to .cloudy/manifests/<writer-id>.jsonl (one document per machine)
+mount:   cloudy mount ─▶ exec rclone nfsmount (macOS) | mount (Linux) of the whole :crypt
+         namespace at archive.mount.point; launchd KeepAlive / systemd Restart
 backup:  lock ─▶ quota check ─▶ probe (password, cat config; offline = skipped)
          ─▶ restic backup --host <host> (--json, + canary file)
          ─▶ rclone serve restic --stdio ─▶ gdrive:<repo_path with {host}>
@@ -43,7 +45,8 @@ state: ~/.local/state/cloudy/{state.json, lock, writer-id, canary, archive-<id>.
 
 | Adapter (`crates/cloudy`) | Implements |
 |---|---|
-| `rclone` | `ArchiveStore` (crypt layer, archive id/key check, upload/compare/download, mirrors); provider flags |
+| `rclone` | `ArchiveRemote` (crypt keys in env), `ArchiveStore` (prefix, archive id/key check, upload/compare/download, mirrors); provider flags |
+| `mount` | `cloudy mount`: stale-mount cleanup, exec rclone with VFS cache |
 | `restic` | `Snapshots` (command, JSON summary, exit classification, canary, marker excludes) |
 | `local` | `LocalFiles` (scan, hash, claim/restore, OS trash, safe download target) |
 | `state_file` | `StateStore` (JSON state, job lock, writer id, journal append+fsync), clock |
@@ -53,7 +56,7 @@ state: ~/.local/state/cloudy/{state.json, lock, writer-id, canary, archive-<id>.
 | `main` | CLI (clap), output, exit codes |
 
 ## CLI
-`archive plan|run|find|get` · `backup run|restore` · `init` (restic repo) · `restic [--host H] <args>` · `status` · `health` · `config show`
+`archive plan|run|find|get` · `backup run|restore` · `init` (restic repo) · `restic [--host H] <args>` · `mount` · `status` · `health` · `config show`
 
 ## External
 - `restic`, `rclone`, `fzf` on PATH (Nix wrapper provides them).

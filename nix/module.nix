@@ -1,6 +1,7 @@
 # Home Manager module: writes ~/.config/cloudy/config.toml and schedules
 # `cloudy <job> run` per configured job (systemd user timer on Linux,
 # launchd agent on macOS, optionally via CloudyRunner.app for TCC: ADR-0008).
+# With `settings.archive.mount`, also keeps `cloudy mount` running (ADR-0013).
 # Settings schema: examples/config.toml. ADR-0003.
 { self }:
 {
@@ -108,6 +109,8 @@ let
     ++ [ exe ];
 
   logFile = job: "${config.home.homeDirectory}/Library/Logs/cloudy-${job}.log";
+
+  mount = cfg.settings.archive.mount or null;
 in
 {
   options.services.cloudy = {
@@ -149,6 +152,40 @@ in
       (lib.mkIf isLinux {
         systemd.user.services = lib.mapAttrs (_: u: u.service) systemdUnits;
         systemd.user.timers = lib.mapAttrs (_: u: u.timer) systemdUnits;
+      })
+
+      # FUSE via fusermount3 from the OS (setuid; not in the Nix store).
+      (lib.mkIf (isLinux && mount != null) {
+        systemd.user.services.cloudy-mount = {
+          Unit.Description = "cloudy archive at ${mount.point}";
+          Service = {
+            Type = "notify";
+            ExecStart = "${exe} mount";
+            ExecStopPost = "-/usr/bin/fusermount3 -uz ${mount.point}";
+            Restart = "on-failure";
+            RestartSec = 30;
+          };
+          Install.WantedBy = [ "default.target" ];
+        };
+      })
+
+      # nfsmount: no macFUSE, no kernel extension; restarted if rclone dies.
+      (lib.mkIf (isDarwin && mount != null) {
+        launchd.agents.cloudy-mount = {
+          enable = true;
+          config = {
+            ProgramArguments = [
+              exe
+              "mount"
+            ];
+            RunAtLoad = true;
+            KeepAlive.SuccessfulExit = false;
+            ThrottleInterval = 60;
+            EnvironmentVariables.CLOUDY_LOG_FILE = logFile "mount";
+            StandardOutPath = logFile "mount";
+            StandardErrorPath = logFile "mount";
+          };
+        };
       })
 
       (lib.mkIf isDarwin {

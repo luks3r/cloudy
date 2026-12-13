@@ -22,6 +22,10 @@ pub fn downloads_dir() -> PathBuf {
     home().join("Downloads")
 }
 
+pub fn cache_dir() -> PathBuf {
+    xdg("XDG_CACHE_HOME", ".cache").join("cloudy")
+}
+
 pub fn state_dir() -> PathBuf {
     xdg("XDG_STATE_HOME", ".local/state").join("cloudy")
 }

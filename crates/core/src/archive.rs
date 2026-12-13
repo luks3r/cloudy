@@ -21,8 +21,8 @@ use crate::{
     error::{Error, IoContext},
     manifest::{Entry, Manifest},
     ports::{
-        ArchiveStore, Clock, Comparison, EntryKind, Fingerprint, LocalFiles, Recorded, Scanned,
-        StateStore, StoreError, Verified,
+        ArchiveStore, Clock, Comparison, EntryKind, Event, Fingerprint, LocalFiles, Progress,
+        Recorded, Scanned, StateStore, StoreError, Verified,
     },
     rules::{self, Decision},
     state::{Job, Outcome, Run},
@@ -232,11 +232,12 @@ pub fn open<S: ArchiveStore, St: StateStore>(
 }
 
 /// The ports `run` drives.
-pub struct Ports<'a, S, L, St, C> {
+pub struct Ports<'a, S, L, St, C, P> {
     pub store: &'a S,
     pub files: &'a L,
     pub state: &'a St,
     pub clock: &'a C,
+    pub progress: &'a P,
 }
 
 /// A finished run plus every per-file error, for the CLI to print.
@@ -267,16 +268,17 @@ impl Tally {
     }
 }
 
-pub fn run<S, L, St, C>(
+pub fn run<S, L, St, C, P>(
     cfg: &ArchiveConfig,
     host: &Host,
-    p: &Ports<'_, S, L, St, C>,
+    p: &Ports<'_, S, L, St, C, P>,
 ) -> Result<Report, Error>
 where
     S: ArchiveStore,
     L: LocalFiles,
     St: StateStore,
     C: Clock,
+    P: Progress,
 {
     let guard = p.state.lock().ctx(|| "acquire job lock".into())?;
     let mut st = p.state.load(&guard).ctx(|| "load state".into())?;
@@ -293,13 +295,19 @@ where
         });
     }
 
+    p.progress.event(Event::Step("opening archive"));
     let Opened {
         id,
         manifest: mut known,
     } = open(p.store, p.state, true)?;
     let id = id.ok_or_else(|| Error::Other("archive not initialized".into()))?;
     let writer = p.state.writer_id().ctx(|| "read writer id".into())?;
+    p.progress
+        .event(Event::Step("planning (hashing new files)"));
     let items = plan(cfg, p.files, &known, started)?;
+    let count = |want: fn(&Action) -> bool| items.iter().filter(|i| want(&i.action)).count();
+    let n_upload = count(|a| matches!(a, Action::Archive { .. }));
+    let n_dedup = count(|a| matches!(a, Action::Dedup { .. }));
     let mut t = Tally::default();
     let mut quota_hit = false;
     let mut have: HashSet<ArchivePath> = known.entries().iter().map(|e| e.dest.clone()).collect();
@@ -321,10 +329,19 @@ where
     }
 
     // Originals first: a duplicate is trashed only once its content is safe remotely.
+    let mut n = 0;
     for item in &items {
         let (Action::Archive { dest, sha256 }, Some(fp)) = (&item.action, item.fingerprint) else {
             continue;
         };
+        n += 1;
+        p.progress.event(Event::Item {
+            verb: "archiving",
+            n,
+            of: n_upload,
+            path: &item.src,
+            size: item.size,
+        });
         if !p.files.unchanged(&item.src, &fp) {
             t.error(&item.src, "changed since plan; skipped");
             continue;
@@ -352,13 +369,22 @@ where
             Err(e) => t.fail(&item.src, format!("verify: {e}")),
         }
     }
+    n = 0;
     for item in &items {
         let (Action::Dedup { dest, sha256 }, Some(fp)) = (&item.action, item.fingerprint) else {
             continue;
         };
+        n += 1;
         if !have.contains(dest) {
             continue; // its original failed this run
         }
+        p.progress.event(Event::Item {
+            verb: "checking duplicate",
+            n,
+            of: n_dedup,
+            path: &item.src,
+            size: item.size,
+        });
         // The manifest may be stale (remote object deleted): check the real copy.
         match verify(p.store, &item.src, fp, dest, *sha256) {
             Ok(Some(proof)) => {
@@ -376,6 +402,7 @@ where
 
     let mut journal = p.state.journal(&id).ctx(|| "read local manifest".into())?;
     if !journal.is_empty() {
+        p.progress.event(Event::Step("syncing manifest"));
         if !journal.ends_with('\n') {
             journal.push('\n');
         }
@@ -763,6 +790,7 @@ mod tests {
                 files,
                 state,
                 clock: &clock,
+                progress: &(),
             },
         )
     }

@@ -39,22 +39,23 @@ state: ~/.local/state/cloudy/{state.json, lock, writer-id, canary, archive-<id>.
 | `category` | category + `YYYY-MM` of a file |
 | `manifest` | archive entries, per-document parsing, sha/dest indexes, malformed-line count |
 | `state` | run history, backup marks (last success/prune/check, canary), quota: 24 h block after a provider refusal, else upload ledger |
-| `ports` | `ArchiveStore`, `LocalFiles`, `StateStore`, `Snapshots`, `Clock`; proof tokens `Verified`, `Recorded` |
+| `ports` | `ArchiveStore`, `LocalFiles`, `StateStore`, `Snapshots`, `Clock`, `Progress` (steps, items; ADR-0017); proof tokens `Verified`, `Recorded` |
 | `archive` | use cases: `plan`, `open`, `run`, `get`, `verify_item` |
 | `backup` | use case: `run` (probe, snapshot, upkeep), `alert`, `health` |
 
 | Adapter (`crates/cloudy`) | Implements |
 |---|---|
-| `rclone` | `ArchiveRemote` (crypt keys in env), `ArchiveStore` (prefix, archive id/key check, upload/compare/download, mirrors); provider flags |
+| `rclone` | `ArchiveRemote` (crypt keys in env), `ArchiveStore` (prefix, archive id/key check, upload with live stats, compare/download, mirrors); provider flags |
 | `mount` | `cloudy mount`: stale-mount cleanup, exec rclone with VFS cache |
-| `restic` | `Snapshots` (command, JSON summary, exit classification, canary, marker excludes) |
+| `restic` | `Snapshots` (command, JSON status + summary, JSON stderr to text, exit classification, canary, marker excludes) |
 | `local` | `LocalFiles` (scan, hash, claim/restore, OS trash, safe download target) |
 | `state_file` | `StateStore` (JSON state, job lock, writer id, journal append+fsync), clock |
 | `config_file`, `paths` | config load, host fallback (short hostname), XDG dirs |
 | `power`, `log`, `notify` | macOS keep-awake, launchd log rotation, desktop notifications |
 | `setup`, `secrets`, `doctor` | one-time setup (Proton Pass, OAuth client, Drive remote, keychain, repo; ADR-0014), read-only checks |
 | `restore` | interactive restore: fzf picks, new folder in ~/Downloads, never overwrites |
-| `main` | CLI (clap), output, exit codes |
+| `ui` | `Progress` impl: live bar on a terminal (indicatif), sparse lines in logs; colour |
+| `main` | CLI (clap), summary on a terminal / JSON otherwise (`--json`), exit codes |
 
 ## CLI
 `archive plan|run|find|get` · `backup run|restore` · `init` (restic repo) · `restic [--host H] <args>` · `mount` · `setup` · `doctor` · `status` · `health` · `config show`

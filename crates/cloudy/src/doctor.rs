@@ -12,6 +12,7 @@ use cloudy_core::{
 use crate::{
     rclone::{self, RcloneStore},
     restic::Restic,
+    ui::{Tone, paint},
 };
 
 /// Prints the checks; `true` when all passed.
@@ -19,7 +20,12 @@ pub fn run(cfg: &Config, restic: Option<&Restic>, st: &State) -> bool {
     let mut all = true;
     let mut report = |ok: bool, what: &str, detail: String| {
         all &= ok;
-        println!("{} {what}: {detail}", if ok { "ok  " } else { "FAIL" });
+        let mark = if ok {
+            paint("ok  ", Tone::Good)
+        } else {
+            paint("FAIL", Tone::Bad)
+        };
+        println!("{mark} {what}: {detail}");
     };
 
     for tool in ["restic", "rclone", "fzf"] {

@@ -18,7 +18,10 @@ use cloudy_core::{
 };
 use serde::Deserialize;
 
-use crate::rclone;
+use crate::{
+    rclone,
+    ui::{Transfer, Ui},
+};
 
 /// restic exit code: snapshot written but some source files were unreadable.
 const RESTIC_PARTIAL: i32 = 3;
@@ -37,6 +40,8 @@ pub struct Restic<'a> {
     canary: PathBuf,
     /// Never backed up, whatever the config says (the archive mount).
     skip: Vec<PathBuf>,
+    /// Shows backup progress; `None` keeps restic's status lines unread.
+    ui: Option<Ui>,
 }
 
 impl<'a> Restic<'a> {
@@ -46,11 +51,18 @@ impl<'a> Restic<'a> {
             host,
             canary,
             skip: Vec::new(),
+            ui: None,
         }
     }
 
     pub fn skipping(mut self, paths: impl IntoIterator<Item = PathBuf>) -> Self {
         self.skip.extend(paths);
+        self
+    }
+
+    /// Report backup progress (and restic's warnings) through `ui`.
+    pub fn reporting(mut self, ui: Ui) -> Self {
+        self.ui = Some(ui);
         self
     }
 
@@ -77,14 +89,25 @@ impl<'a> Restic<'a> {
         cmd
     }
 
-    /// Run to completion with output passed through; error on failure.
+    /// Run to completion; error on failure. Output passes through, except
+    /// under a live progress bar: then it is captured and its last stderr
+    /// line goes into the error.
     fn run(&self, what: &str, cmd: &mut Command) -> Result<(), Error> {
-        let status = cmd.status().map_err(spawn_error)?;
-        if status.success() {
-            Ok(())
+        let (status, last) = if self.ui.as_ref().is_some_and(Ui::is_live) {
+            let out = cmd.stdin(Stdio::null()).output().map_err(spawn_error)?;
+            let err = String::from_utf8_lossy(&out.stderr);
+            let last = err.lines().rfind(|l| !l.trim().is_empty()).map(readable_ref);
+            (out.status, last)
         } else {
-            Err(Error::Other(format!("restic {what}: {status}")))
+            (cmd.status().map_err(spawn_error)?, None)
+        };
+        if status.success() {
+            return Ok(());
         }
+        Err(Error::Other(match last {
+            Some(l) => format!("restic {what}: {status}: {l}"),
+            None => format!("restic {what}: {status}"),
+        }))
     }
 
     /// Backup paths: the configured ones plus the canary, unless inside one.
@@ -111,11 +134,44 @@ fn io_err(context: &str) -> impl FnOnce(std::io::Error) -> Error + '_ {
     }
 }
 
+/// `--json` makes restic's stderr JSON too: `error` per unreadable file,
+/// `exit_error` at the end. Other lines pass through.
+#[derive(Deserialize)]
+struct ErrorLine {
+    message: Option<String>,
+    error: Option<ErrorText>,
+}
+
+#[derive(Deserialize)]
+struct ErrorText {
+    message: String,
+}
+
+fn readable_ref(line: &str) -> String {
+    readable(line.to_owned())
+}
+
+fn readable(line: String) -> String {
+    match serde_json::from_str::<ErrorLine>(&line) {
+        Ok(ErrorLine { error: Some(e), .. }) => format!("warning: {}", e.message),
+        Ok(ErrorLine {
+            message: Some(m), ..
+        }) => m,
+        Ok(_) | Err(_) => line,
+    }
+}
+
+/// One `restic backup --json` line: `status` while running, `summary` at the end.
 #[derive(Deserialize)]
 struct Message {
     message_type: String,
     snapshot_id: Option<String>,
     data_added_packed: Option<u64>,
+    total_bytes: Option<u64>,
+    bytes_done: Option<u64>,
+    total_files: Option<u64>,
+    files_done: Option<u64>,
+    seconds_remaining: Option<u64>,
 }
 
 impl Snapshots for Restic<'_> {
@@ -201,6 +257,8 @@ impl Snapshots for Restic<'_> {
         }
         cmd.args(self.paths());
 
+        // `--json` reports status 60 times a second by default.
+        cmd.env("RESTIC_PROGRESS_FPS", "2");
         let mut child = cmd
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -208,11 +266,16 @@ impl Snapshots for Restic<'_> {
             .map_err(spawn_error)?;
 
         // Echo stderr live, keep a tail for the run record.
+        let ui = self.ui.clone();
         let err_reader = child.stderr.take().map(|stderr| {
             thread::spawn(move || {
                 let mut tail = Vec::new();
-                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                    eprintln!("{line}");
+                for raw in BufReader::new(stderr).lines().map_while(Result::ok) {
+                    let line = readable(raw);
+                    match &ui {
+                        Some(ui) => ui.println(&line),
+                        None => eprintln!("{line}"),
+                    }
                     tail.push(line);
                     if tail.len() > STDERR_TAIL {
                         tail.remove(0);
@@ -225,11 +288,25 @@ impl Snapshots for Restic<'_> {
         let (mut snapshot_id, mut bytes_added) = (None, 0);
         if let Some(stdout) = child.stdout.take() {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if let Ok(m) = serde_json::from_str::<Message>(&line)
-                    && m.message_type == "summary"
-                {
-                    snapshot_id = m.snapshot_id;
-                    bytes_added = m.data_added_packed.unwrap_or(0);
+                let Ok(m) = serde_json::from_str::<Message>(&line) else {
+                    continue;
+                };
+                match m.message_type.as_str() {
+                    "summary" => {
+                        snapshot_id = m.snapshot_id;
+                        bytes_added = m.data_added_packed.unwrap_or(0);
+                    }
+                    "status" => {
+                        if let Some(ui) = &self.ui {
+                            ui.transfer(&Transfer {
+                                done: m.bytes_done.unwrap_or(0),
+                                total: m.total_bytes.unwrap_or(0),
+                                files: m.files_done.zip(m.total_files),
+                                eta: m.seconds_remaining,
+                            });
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -348,6 +425,21 @@ fn escape_pattern(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn json_stderr_becomes_text() {
+        let err = r#"{"message_type":"error","error":{"message":"open /a: permission denied"},"during":"archival","item":"/a"}"#;
+        assert_eq!(readable(err.into()), "warning: open /a: permission denied");
+        let exit = r#"{"message_type":"exit_error","code":3,"message":"Warning: at least one source file could not be read"}"#;
+        assert_eq!(
+            readable(exit.into()),
+            "Warning: at least one source file could not be read"
+        );
+        assert_eq!(
+            readable("Fatal: wrong password".into()),
+            "Fatal: wrong password"
+        );
+    }
     use std::path::Path;
 
     use super::*;

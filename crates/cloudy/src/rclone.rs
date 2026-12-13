@@ -6,9 +6,9 @@
 //! archive rclone IO goes through here, the mount included.
 
 use std::{
-    io::Write,
+    io::{BufRead, BufReader, Write},
     path::Path,
-    process::{Command, Output, Stdio},
+    process::{Command, ExitStatus, Output, Stdio},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -19,7 +19,12 @@ use cloudy_core::{
     types::{ArchiveId, ArchivePath, Invalid, ShellCommand, WriterId},
 };
 
-use crate::state_file::random_hex;
+use serde::Deserialize;
+
+use crate::{
+    state_file::random_hex,
+    ui::{Transfer, Ui},
+};
 
 /// Flags for every rclone call to this provider (ADR-0001: quirks are data).
 pub const fn flags(profile: Profile) -> &'static [&'static str] {
@@ -106,6 +111,8 @@ pub struct RcloneStore {
     /// Prefix for paths inside cloudy's part of the archive, e.g.
     /// `:crypt,remote="gdrive:Archive":Downloads/`.
     root: String,
+    /// Shows upload progress; `None` uploads silently.
+    ui: Option<Ui>,
 }
 
 impl RcloneStore {
@@ -115,7 +122,17 @@ impl RcloneStore {
             Some(p) => format!("{}{p}/", remote.namespace),
             None => remote.namespace.clone(),
         };
-        Ok(Self { remote, root })
+        Ok(Self {
+            remote,
+            root,
+            ui: None,
+        })
+    }
+
+    /// Report upload progress through `ui`.
+    pub fn reporting(mut self, ui: Ui) -> Self {
+        self.ui = Some(ui);
+        self
     }
 
     fn path(&self, rel: &str) -> String {
@@ -144,20 +161,48 @@ impl RcloneStore {
 
     fn rclone_ok(&self, args: &[&str], stdin: Option<&[u8]>) -> Result<(), StoreError> {
         let out = self.rclone(args, stdin)?;
-        if out.status.success() {
-            return Ok(());
+        failure(args, out.status, &stderr_text(&out))
+    }
+
+    /// A transfer: with a `ui`, rclone's JSON log is read live for its
+    /// stats; other log lines become the error text.
+    fn transfer(&self, args: &[&str]) -> Result<(), StoreError> {
+        let Some(ui) = &self.ui else {
+            return self.rclone_ok(args, None);
+        };
+        let mut cmd = self.remote.command();
+        cmd.args(args)
+            .args([
+                "--use-json-log",
+                "--stats",
+                "1s",
+                "--stats-log-level",
+                "NOTICE",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        let io = |e: std::io::Error| StoreError::Failed(format!("rclone: {e}"));
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| StoreError::Failed(format!("spawn rclone (is it on PATH?): {e}")))?;
+        let mut text = String::new();
+        if let Some(stderr) = child.stderr.take() {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                match serde_json::from_str::<LogLine>(&line) {
+                    Ok(LogLine { stats: Some(s), .. }) => ui.transfer(&Transfer {
+                        done: s.bytes,
+                        total: s.total_bytes,
+                        files: None,
+                        eta: s.eta,
+                    }),
+                    Ok(LogLine { msg, .. }) => text.push_str(msg.trim()),
+                    Err(_) => text.push_str(&line),
+                }
+                text.push('\n');
+            }
         }
-        let err = stderr_text(&out);
-        let msg = format!(
-            "rclone {}: {}",
-            args.first().unwrap_or(&""),
-            last_line(&err)
-        );
-        Err(if is_upload_limit(&err) {
-            StoreError::QuotaExhausted(msg)
-        } else {
-            StoreError::Failed(msg)
-        })
+        failure(args, child.wait().map_err(io)?, &text)
     }
 
     /// File contents; `None` if absent.
@@ -298,12 +343,9 @@ impl ArchiveStore for RcloneStore {
         let to = self.path(dest.as_str());
         if local.is_dir() {
             // Resumable: files already there and equal are skipped.
-            self.rclone_ok(
-                &["copy", "--immutable", "--create-empty-src-dirs", src, &to],
-                None,
-            )
+            self.transfer(&["copy", "--immutable", "--create-empty-src-dirs", src, &to])
         } else {
-            self.rclone_ok(&["copyto", "--immutable", src, &to], None)
+            self.transfer(&["copyto", "--immutable", src, &to])
         }
     }
 
@@ -381,6 +423,35 @@ impl ArchiveStore for RcloneStore {
         let path = self.path(&format!("{MIRROR_DIR}/{writer}.jsonl"));
         self.rclone_ok(&["rcat", &path], Some(jsonl.as_bytes()))
     }
+}
+
+/// `Ok` on success, else the error named by rclone's last log line.
+fn failure(args: &[&str], status: ExitStatus, err: &str) -> Result<(), StoreError> {
+    if status.success() {
+        return Ok(());
+    }
+    let msg = format!("rclone {}: {}", args.first().unwrap_or(&""), last_line(err));
+    Err(if is_upload_limit(err) {
+        StoreError::QuotaExhausted(msg)
+    } else {
+        StoreError::Failed(msg)
+    })
+}
+
+/// One line of `rclone --use-json-log`; stats lines carry `stats`.
+#[derive(Deserialize)]
+struct LogLine {
+    #[serde(default)]
+    msg: String,
+    stats: Option<Stats>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Stats {
+    bytes: u64,
+    total_bytes: u64,
+    eta: Option<u64>,
 }
 
 fn utf8(p: &Path) -> Result<&str, StoreError> {

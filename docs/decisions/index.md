@@ -18,3 +18,4 @@
 | [0014](0014-secrets-setup.md) | Secrets: generated into Proton Pass, copied to the OS credential store by `cloudy setup` | accepted |
 | [0015](0015-archive-folders.md) | Archive whole folders as one unit (tree fingerprint, tree hash) | accepted |
 | [0016](0016-targets-and-services.md) | Several targets; rclone providers as data, per-target encryption, services (Immich) as a new port | accepted (direction) |
+| [0017](0017-progress-output.md) | Progress port; summary on a terminal, JSON otherwise | accepted |

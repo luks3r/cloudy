@@ -1,6 +1,8 @@
 //! CLI entry: wires the adapters into the core use cases (ADR-0010).
 //! Exit codes for `run` commands: 0 success/skipped, 1 failed, 3 partial,
 //! 75 quota exhausted. `health` exits 1 when something needs attention.
+//! Runs print a summary on a terminal and their JSON record otherwise
+//! (`--json` forces it); progress goes to stderr (`ui`, ADR-0017).
 
 mod config_file;
 mod doctor;
@@ -16,8 +18,9 @@ mod restore;
 mod secrets;
 mod setup;
 mod state_file;
+mod ui;
 
-use std::{ffi::OsString, path::PathBuf, process::ExitCode};
+use std::{ffi::OsString, io::IsTerminal, path::PathBuf, process::ExitCode};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -30,7 +33,12 @@ use cloudy_core::{
 };
 
 use crate::{
-    local::LocalFs, power::KeepAwake, rclone::RcloneStore, restic::Restic, state_file::JsonState,
+    local::LocalFs,
+    power::KeepAwake,
+    rclone::RcloneStore,
+    restic::Restic,
+    state_file::JsonState,
+    ui::{Tone, Ui, paint},
 };
 
 #[derive(Parser)]
@@ -88,6 +96,9 @@ enum BackupCmd {
     Run {
         #[arg(long)]
         dry_run: bool,
+        /// Print the run record as JSON (default when not on a terminal).
+        #[arg(long)]
+        json: bool,
     },
     /// Pick files and folders from a snapshot (fzf); restores into a new
     /// folder in ~/Downloads, never over existing files.
@@ -108,7 +119,11 @@ enum ArchiveCmd {
         json: bool,
     },
     /// Upload, verify, record, then move local files to the OS trash.
-    Run,
+    Run {
+        /// Print the run record as JSON (default when not on a terminal).
+        #[arg(long)]
+        json: bool,
+    },
     /// Search archived files by name or archive path.
     Find {
         query: String,
@@ -210,12 +225,16 @@ fn real_main() -> Result<ExitCode> {
             mount::run(a, m, &paths::cache_dir().join("rclone"))?;
         }
         Cmd::Config(ConfigCmd::Show) => print!("{}", toml::to_string_pretty(&load()?)?),
-        Cmd::Backup(BackupCmd::Run { dry_run }) => {
+        Cmd::Backup(BackupCmd::Run { dry_run, json }) => {
             let cfg = load()?;
             let host = config_file::host(&cfg);
             let _awake = KeepAwake::start();
             let b = cfg.backup()?;
-            let run = backup::run(b, &restic(&cfg, &host)?, &state, &clock, dry_run)?;
+            let ui = Ui::new();
+            let restic = restic(&cfg, &host)?.reporting(ui.clone());
+            let run = backup::run(b, &restic, &state, &clock, &ui, dry_run);
+            ui.finish();
+            let run = run?;
             if !dry_run
                 && let Some(text) = backup::alert(
                     &run,
@@ -226,7 +245,7 @@ fn real_main() -> Result<ExitCode> {
             {
                 notify::send(&text);
             }
-            return finish(&run);
+            return finish(&run, json);
         }
         Cmd::Backup(BackupCmd::Restore { host, snapshot }) => {
             let cfg = load()?;
@@ -235,19 +254,23 @@ fn real_main() -> Result<ExitCode> {
                 restore::interactive(&restic(&cfg, &host)?, snapshot, &paths::downloads_dir())?;
             println!("restored into {}", target.display());
         }
-        Cmd::Archive(ArchiveCmd::Run) => {
+        Cmd::Archive(ArchiveCmd::Run { json }) => {
             let cfg = load()?;
             let host = config_file::host(&cfg);
             let a = cfg.archive()?;
             let _awake = KeepAwake::start();
-            let store = RcloneStore::open(a)?;
+            let ui = Ui::new();
+            let store = RcloneStore::open(a)?.reporting(ui.clone());
             let ports = Ports {
                 store: &store,
                 files: &LocalFs,
                 state: &state,
                 clock: &clock,
+                progress: &ui,
             };
-            let report = archive::run(a, &host, &ports)?;
+            let report = archive::run(a, &host, &ports);
+            ui.finish();
+            let report = report?;
             for e in &report.errors {
                 eprintln!("error: {e}");
             }
@@ -257,7 +280,7 @@ fn real_main() -> Result<ExitCode> {
                     report.run.message.as_deref().unwrap_or("see cloudy status")
                 ));
             }
-            return finish(&report.run);
+            return finish(&report.run, json);
         }
         Cmd::Archive(ArchiveCmd::Plan { json }) => {
             let cfg = load()?;
@@ -295,15 +318,51 @@ fn real_main() -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// Print the run record; exit code from its outcome.
-fn finish(run: &Run) -> Result<ExitCode> {
-    println!("{}", serde_json::to_string(run)?);
+/// Print the run (summary on a terminal, else JSON); exit code from its
+/// outcome.
+fn finish(run: &Run, json: bool) -> Result<ExitCode> {
+    if json || !std::io::stdout().is_terminal() {
+        println!("{}", serde_json::to_string(run)?);
+    } else {
+        println!("{}", summary(run));
+    }
     Ok(match run.outcome {
         Outcome::Success | Outcome::Skipped => ExitCode::SUCCESS,
         Outcome::Partial => ExitCode::from(3),
         Outcome::QuotaExhausted => ExitCode::from(75),
         Outcome::Failed => ExitCode::FAILURE,
     })
+}
+
+/// `backup: done (took 3m, snapshot 1a2b3c4d, uploaded 1.2 GB)` plus the
+/// run's message on a second line.
+fn summary(run: &Run) -> String {
+    let (word, tone) = match run.outcome {
+        Outcome::Success => ("done", Tone::Good),
+        Outcome::Partial => ("partly done", Tone::Warn),
+        Outcome::Skipped => ("skipped", Tone::Warn),
+        Outcome::QuotaExhausted => ("stopped, upload quota reached", Tone::Warn),
+        Outcome::Failed => ("FAILED", Tone::Bad),
+    };
+    let mut facts = vec![format!(
+        "took {}",
+        ago(run.finished.saturating_sub(run.started))
+    )];
+    if let Some(id) = &run.snapshot_id {
+        facts.push(format!(
+            "snapshot {}",
+            id.chars().take(8).collect::<String>()
+        ));
+    }
+    if run.bytes_uploaded > 0 {
+        facts.push(format!("uploaded {}", human_bytes(run.bytes_uploaded)));
+    }
+    let job = format!("{:?}", run.job).to_lowercase();
+    let mut text = format!("{job}: {} ({})", paint(word, tone), facts.join(", "));
+    if let Some(m) = &run.message {
+        text += &format!("\n  {m}");
+    }
+    text
 }
 
 /// The restic adapter for `host`: canary in the state dir, archive mount

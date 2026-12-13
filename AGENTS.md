@@ -4,16 +4,16 @@ Personal archive (free disk: Downloads → encrypted Drive) + backup tool. Rust 
 Pre-alpha, single user. Results over polish.
 
 ## Map
-- `src/` — single crate. Module docs live in `//!` headers; read them before editing a module.
+- `crates/core/` — domain, ports, use cases; no IO (ADR-0010). `crates/cloudy/` — adapters + CLI. Module docs live in `//!` headers; read them before editing a module.
 - `nix/module.nix` — HM module (`services.cloudy`). `flake.nix` — package, module, devShell.
 - `macos/CloudyRunner/` — TCC runner app (ADR-0008). Build/grant: `docs/macos-runner.md`.
-- `examples/config.toml` — reference config; keep in sync with `src/config.rs`.
+- `examples/config.toml` — reference config; keep in sync with `crates/core/src/config.rs`.
 - `docs/architecture.md` — current state. `docs/decisions/index.md` — ADR list. `docs/vision.md` — long-term goals.
 
 ## Commands
 - `nix develop` — toolchain + restic + rclone.
-- `cargo test`, `cargo clippy -- -D warnings`, `cargo fmt`.
-- `nix build` — packaged, wrapped binary (restic/rclone on PATH).
+- `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --all`.
+- `nix build` — packaged, wrapped binary (restic/rclone on PATH). `nix flake check` — build, tests, clippy.
 
 ## Rules
 - ADR = current decision, not law. User request conflicts with ADR → do it, mark ADR `superseded`, add new ADR, say so in reply.
@@ -22,7 +22,8 @@ Pre-alpha, single user. Results over polish.
 - Provider quirks are data (`remote::Profile`), not new trait impls. See ADR-0001.
 - App stays Nix-agnostic: Nix generates config, app reads it. See ADR-0003.
 - Never delete user data or remote snapshots without explicit user request.
-- Archive invariant: local file goes to OS trash only after remote verify + manifest fsync (ADR-0006). Archive encryption stays on by default.
+- Archive invariant: local file goes to OS trash only after remote verify + manifest fsync (ADR-0006), enforced by `ports::Verified` / `ports::Recorded`; never add a public constructor for them. Archive encryption stays on by default.
+- Core does no IO: new outside access = new port method + adapter, not a `clippy.toml` exception.
 
 ## Docs format
 - ADR: `docs/decisions/NNNN-slug.md`, ≤20 lines: Status, Context, Decision, Consequences, Revisit when. Add line to `index.md`.

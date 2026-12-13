@@ -1,0 +1,310 @@
+//! Config schema. The TOML shape (`Raw*`, mirrored by
+//! `examples/config.toml`, written by the HM module: ADR-0003) is parsed
+//! into checked types: remotes are resolved, encryption is an enum that
+//! carries its password command, lists that must not be empty are
+//! `NonEmpty`. A `Config` that exists is fully valid.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    error::Error,
+    remote::{Profile, Remote},
+    rules::Rule,
+    types::{
+        AbsPath, Days, Host, Invalid, NonEmpty, PackSizeMib, RemoteDir, RepoPath, ShellCommand,
+    },
+};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "RawConfig", into = "RawConfig")]
+pub struct Config {
+    /// This machine's name; the CLI falls back to the short hostname.
+    pub host: Option<Host>,
+    pub backup: Option<BackupConfig>,
+    pub archive: Option<ArchiveConfig>,
+    remotes: BTreeMap<String, RemoteConfig>,
+}
+
+impl Config {
+    pub fn backup(&self) -> Result<&BackupConfig, Error> {
+        self.backup.as_ref().ok_or(Error::MissingSection("backup"))
+    }
+
+    pub fn archive(&self) -> Result<&ArchiveConfig, Error> {
+        self.archive
+            .as_ref()
+            .ok_or(Error::MissingSection("archive"))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteConfig {
+    /// Remote name in rclone.conf, without the colon.
+    pub rclone_remote: String,
+    pub profile: Profile,
+}
+
+#[derive(Debug, Clone)]
+pub struct BackupConfig {
+    pub remote: Remote,
+    /// Folder of the repository; `{host}` makes it per machine.
+    pub repo_path: RepoPath,
+    pub password_command: ShellCommand,
+    pub paths: NonEmpty<AbsPath>,
+    pub excludes: Vec<String>,
+    pub tags: Vec<String>,
+    pub pack_size_mib: PackSizeMib,
+}
+
+#[derive(Debug, Clone)]
+pub struct ArchiveConfig {
+    pub remote: Remote,
+    /// Folder inside the remote.
+    pub path: RemoteDir,
+    pub encryption: Encryption,
+    /// Directories whose top-level entries get archived.
+    pub sources: NonEmpty<AbsPath>,
+    /// Entries younger than this (max of birth time and mtime) stay local.
+    pub min_age_days: Days,
+    /// Suffixes of in-progress downloads; never archived.
+    pub partial_suffixes: Vec<String>,
+    /// Checked before the built-in rules (ADR-0011).
+    pub rules: Vec<Rule>,
+}
+
+/// Archive encryption (ADR-0006). On by default; turning it off is explicit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Encryption {
+    /// rclone crypt; the command prints the password.
+    Crypt {
+        password_command: ShellCommand,
+    },
+    Plain,
+}
+
+// --- TOML shape -----------------------------------------------------------------
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host: Option<Host>,
+    remotes: BTreeMap<String, RemoteConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    backup: Option<RawBackup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    archive: Option<RawArchive>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawBackup {
+    remote: String,
+    repo_path: RepoPath,
+    password_command: ShellCommand,
+    paths: NonEmpty<AbsPath>,
+    #[serde(default)]
+    excludes: Vec<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default = "default_pack_size_mib")]
+    pack_size_mib: PackSizeMib,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawArchive {
+    remote: String,
+    #[serde(default = "default_archive_path")]
+    path: RemoteDir,
+    #[serde(default = "default_true")]
+    encrypt: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    password_command: Option<ShellCommand>,
+    sources: NonEmpty<AbsPath>,
+    #[serde(default = "default_min_age_days")]
+    min_age_days: Days,
+    #[serde(default = "default_partial_suffixes")]
+    partial_suffixes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    rules: Vec<Rule>,
+}
+
+fn default_pack_size_mib() -> PackSizeMib {
+    PackSizeMib::MIN.saturating_add(63)
+}
+fn default_archive_path() -> RemoteDir {
+    RemoteDir::archive_default()
+}
+fn default_true() -> bool {
+    true
+}
+fn default_min_age_days() -> Days {
+    Days(7)
+}
+fn default_partial_suffixes() -> Vec<String> {
+    [".part", ".crdownload", ".download", ".tmp", ".partial"]
+        .map(String::from)
+        .into()
+}
+
+impl TryFrom<RawConfig> for Config {
+    type Error = Invalid;
+    fn try_from(raw: RawConfig) -> Result<Self, Invalid> {
+        let remote = |key: &str| {
+            raw.remotes
+                .get(key)
+                .map(|r| Remote {
+                    key: key.to_owned(),
+                    rclone_remote: r.rclone_remote.clone(),
+                    profile: r.profile,
+                })
+                .ok_or_else(|| Invalid::new("remote", key, "not defined in [remotes]"))
+        };
+        let backup = raw
+            .backup
+            .clone()
+            .map(|b| {
+                Ok::<_, Invalid>(BackupConfig {
+                    remote: remote(&b.remote)?,
+                    repo_path: b.repo_path,
+                    password_command: b.password_command,
+                    paths: b.paths,
+                    excludes: b.excludes,
+                    tags: b.tags,
+                    pack_size_mib: b.pack_size_mib,
+                })
+            })
+            .transpose()?;
+        let archive = raw
+            .archive
+            .clone()
+            .map(|a| {
+                let encryption = match (a.encrypt, a.password_command) {
+                    (true, Some(password_command)) => Encryption::Crypt { password_command },
+                    (true, None) => {
+                        return Err(Invalid::new(
+                            "archive",
+                            "encrypt = true",
+                            "needs archive.password_command (or encrypt = false)",
+                        ));
+                    }
+                    (false, _) => Encryption::Plain,
+                };
+                Ok(ArchiveConfig {
+                    remote: remote(&a.remote)?,
+                    path: a.path,
+                    encryption,
+                    sources: a.sources,
+                    min_age_days: a.min_age_days,
+                    partial_suffixes: a.partial_suffixes,
+                    rules: a.rules,
+                })
+            })
+            .transpose()?;
+        Ok(Self {
+            host: raw.host,
+            backup,
+            archive,
+            remotes: raw.remotes,
+        })
+    }
+}
+
+impl From<Config> for RawConfig {
+    fn from(c: Config) -> Self {
+        Self {
+            host: c.host,
+            remotes: c.remotes,
+            backup: c.backup.map(|b| RawBackup {
+                remote: b.remote.key,
+                repo_path: b.repo_path,
+                password_command: b.password_command,
+                paths: b.paths,
+                excludes: b.excludes,
+                tags: b.tags,
+                pack_size_mib: b.pack_size_mib,
+            }),
+            archive: c.archive.map(|a| {
+                let (encrypt, password_command) = match a.encryption {
+                    Encryption::Crypt { password_command } => (true, Some(password_command)),
+                    Encryption::Plain => (false, None),
+                };
+                RawArchive {
+                    remote: a.remote.key,
+                    path: a.path,
+                    encrypt,
+                    password_command,
+                    sources: a.sources,
+                    min_age_days: a.min_age_days,
+                    partial_suffixes: a.partial_suffixes,
+                    rules: a.rules,
+                }
+            }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EXAMPLE: &str = include_str!("../../../examples/config.toml");
+
+    fn parse(s: &str) -> Result<Config, toml::de::Error> {
+        toml::from_str(s)
+    }
+
+    #[test]
+    fn example_config_parses() {
+        let cfg = parse(EXAMPLE).unwrap();
+        assert_eq!(cfg.backup().unwrap().remote.profile, Profile::Gdrive);
+        assert_eq!(cfg.backup().unwrap().pack_size_mib.get(), 64);
+        let a = cfg.archive().unwrap();
+        assert!(matches!(a.encryption, Encryption::Crypt { .. }));
+        assert_eq!(a.min_age_days, Days(7));
+        assert!(!a.rules.is_empty());
+    }
+
+    #[test]
+    fn defaults() {
+        assert_eq!(default_archive_path().as_str(), "Archive");
+        assert_eq!(default_pack_size_mib().get(), 64);
+    }
+
+    #[test]
+    fn unknown_remote_rejected() {
+        let text = EXAMPLE.replace("remote = \"gdrive\"", "remote = \"nope\"");
+        assert!(parse(&text).is_err());
+    }
+
+    #[test]
+    fn encrypt_requires_password() {
+        let text = "[remotes.g]\nrclone_remote = \"g\"\nprofile = \"gdrive\"\n\
+                    [archive]\nremote = \"g\"\nsources = [\"/tmp\"]\n";
+        assert!(parse(text).is_err());
+        let plain = format!("{text}encrypt = false\n");
+        assert!(matches!(
+            parse(&plain).unwrap().archive.unwrap().encryption,
+            Encryption::Plain
+        ));
+    }
+
+    #[test]
+    fn empty_or_relative_paths_rejected() {
+        let base = "[remotes.g]\nrclone_remote = \"g\"\nprofile = \"gdrive\"\n\
+                    [archive]\nremote = \"g\"\nencrypt = false\n";
+        assert!(parse(&format!("{base}sources = []\n")).is_err());
+        assert!(parse(&format!("{base}sources = [\"Downloads\"]\n")).is_err());
+    }
+
+    #[test]
+    fn config_round_trips() {
+        let cfg = parse(EXAMPLE).unwrap();
+        let again = parse(&toml::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(again.archive.unwrap().rules, cfg.archive.unwrap().rules);
+    }
+}

@@ -1,0 +1,252 @@
+//! Ports: everything the use cases need from the outside world (ADR-0010).
+//! Adapters in `crates/cloudy` implement them; tests use in-memory fakes.
+//! Calls are statically dispatched (generics), so no trait objects.
+//!
+//! `Verified` and `Recorded` are proof tokens with crate-private
+//! constructors: an adapter can receive them but never make one. That puts
+//! the archive invariant (ADR-0006) in the type system: `LocalFiles::claim`
+//! needs a `Verified` (the remote copy compared equal) and
+//! `LocalFiles::trash` needs a `Recorded` (claimed and journaled).
+//!
+//! ```compile_fail
+//! // Adapters cannot forge a proof token:
+//! let r = cloudy_core::ports::Recorded { claim: (), src: std::path::PathBuf::new() };
+//! ```
+
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
+
+use crate::{
+    error::Error,
+    manifest::Entry,
+    state::State,
+    types::{ArchiveId, ArchivePath, RelPath, Sha256, WriterId},
+};
+
+// --- time -------------------------------------------------------------------------
+
+pub trait Clock {
+    /// Unix seconds.
+    fn now(&self) -> u64;
+}
+
+impl<F: Fn() -> u64> Clock for F {
+    fn now(&self) -> u64 {
+        self()
+    }
+}
+
+// --- archive store ------------------------------------------------------------------
+
+/// Result of comparing a local file with an archived object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Comparison {
+    Match,
+    Differ,
+    Missing,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    /// The provider refused uploads (daily cap).
+    #[error("provider refused uploads: {0}")]
+    QuotaExhausted(String),
+    /// The archive has data but its id marker does not decrypt.
+    #[error("{0} has data but no readable archive id: wrong password, or not a cloudy archive")]
+    WrongKey(String),
+    #[error("{0}")]
+    Failed(String),
+}
+
+/// The archive file store (ADR-0006). Encryption is the adapter's business.
+pub trait ArchiveStore {
+    /// The archive's id; doubles as the key check. With `create`, an empty
+    /// archive is initialized; without, it yields `None`.
+    fn identify(&self, create: bool) -> Result<Option<ArchiveId>, StoreError>;
+    /// Upload; never overwrites a different existing object.
+    fn upload(&self, local: &Path, dest: &ArchivePath) -> Result<(), StoreError>;
+    /// Compare content (names may differ: dedup).
+    fn compare(&self, local: &Path, dest: &ArchivePath) -> Result<Comparison, StoreError>;
+    fn download(&self, dest: &ArchivePath, local: &Path) -> Result<(), StoreError>;
+    /// Every machine's manifest mirror, one document each.
+    fn mirrors(&self) -> Result<Vec<String>, StoreError>;
+    fn put_mirror(&self, writer: &WriterId, jsonl: &str) -> Result<(), StoreError>;
+}
+
+// --- local files ----------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryKind {
+    File,
+    Dir,
+    Other,
+}
+
+/// File identity and version as of a scan. Any content or metadata write
+/// changes it (ctime cannot be set by users).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fingerprint {
+    pub dev: u64,
+    pub ino: u64,
+    pub size: u64,
+    pub mtime: (i64, i64),
+    pub ctime: (i64, i64),
+}
+
+impl Fingerprint {
+    /// Same inode and content state; ctime is ignored because a rename
+    /// (the claim itself) bumps it.
+    pub fn same_version(&self, other: &Self) -> bool {
+        (self.dev, self.ino, self.size, self.mtime)
+            == (other.dev, other.ino, other.size, other.mtime)
+    }
+}
+
+/// One top-level entry of a source directory.
+#[derive(Debug, Clone)]
+pub struct Scanned {
+    pub path: PathBuf,
+    /// `None` for names that are not UTF-8.
+    pub name: Option<String>,
+    pub kind: EntryKind,
+    pub size: u64,
+    /// Birth time, where the filesystem has one.
+    pub born: Option<u64>,
+    pub modified: u64,
+    pub fingerprint: Fingerprint,
+}
+
+/// Proof that the archived copy of `src` (as planned and hashed) compared
+/// equal. Only the core creates one.
+#[derive(Debug)]
+pub struct Verified {
+    src: PathBuf,
+    fingerprint: Fingerprint,
+    sha256: Sha256,
+}
+
+impl Verified {
+    pub(crate) fn new(src: PathBuf, fingerprint: Fingerprint, sha256: Sha256) -> Self {
+        Self {
+            src,
+            fingerprint,
+            sha256,
+        }
+    }
+
+    pub fn src(&self) -> &Path {
+        &self.src
+    }
+
+    pub fn fingerprint(&self) -> &Fingerprint {
+        &self.fingerprint
+    }
+
+    pub fn sha256(&self) -> &Sha256 {
+        &self.sha256
+    }
+}
+
+/// Proof that a claimed file is verified remotely and its manifest entry is
+/// on disk: the only thing `LocalFiles::trash` accepts. Only the core
+/// creates one.
+#[derive(Debug)]
+pub struct Recorded<C> {
+    claim: C,
+    src: PathBuf,
+}
+
+impl<C> Recorded<C> {
+    pub(crate) fn new(claim: C, src: PathBuf) -> Self {
+        Self { claim, src }
+    }
+
+    /// The claim and the path it came from (for restoring on failure).
+    pub fn into_parts(self) -> (C, PathBuf) {
+        (self.claim, self.src)
+    }
+}
+
+/// Source directories and the claim/trash protocol (ADR-0006).
+pub trait LocalFiles {
+    /// A file moved out of its source path, awaiting trash or restore.
+    type Claim;
+
+    fn scan(&self, dir: &Path) -> io::Result<Vec<Scanned>>;
+    /// Whether `rel` exists inside `entry` (rules' `contains`).
+    fn contains(&self, entry: &Path, rel: &RelPath) -> bool;
+    fn sha256(&self, path: &Path) -> io::Result<Sha256>;
+    /// The path still holds exactly the scanned version.
+    fn unchanged(&self, path: &Path, fingerprint: &Fingerprint) -> bool;
+    /// Take the verified version away from its path atomically, then check
+    /// identity and hash. `None` (with the file put back) if it changed.
+    /// Never deletes: an interrupted claim stays behind as an orphan.
+    fn claim(&self, file: &Verified) -> io::Result<Option<Self::Claim>>;
+    /// Put a claim back without replacing anything at `src`.
+    fn restore(&self, claim: Self::Claim, src: &Path) -> io::Result<()>;
+    /// Move to the OS trash; on failure, restore and report.
+    fn trash(&self, file: Recorded<Self::Claim>) -> io::Result<()>;
+    /// Create `dir/name` from a temp file that `fill` writes and checks;
+    /// never replaces an existing file; leaves nothing behind on failure.
+    fn receive(
+        &self,
+        dir: &Path,
+        name: &str,
+        fill: &mut dyn FnMut(&Path) -> Result<(), Error>,
+    ) -> Result<PathBuf, Error>;
+}
+
+// --- state ------------------------------------------------------------------------------
+
+/// Run history, journal and job lock. Mutating calls take the lock guard,
+/// so they cannot run unlocked.
+pub trait StateStore {
+    /// Held while a job runs; serializes jobs across processes.
+    type Guard;
+
+    fn lock(&self) -> io::Result<Self::Guard>;
+    fn load(&self, held: &Self::Guard) -> io::Result<State>;
+    fn save(&self, held: &Self::Guard, state: &State) -> io::Result<()>;
+    /// Read-only view for `status` (atomic replace keeps it consistent).
+    fn peek(&self) -> io::Result<State>;
+    fn writer_id(&self) -> io::Result<WriterId>;
+    /// This machine's journal of an archive (JSONL; empty if none).
+    fn journal(&self, archive: &ArchiveId) -> io::Result<String>;
+    /// Append and fsync before the file may be trashed.
+    fn append_journal(
+        &self,
+        held: &Self::Guard,
+        archive: &ArchiveId,
+        entry: &Entry,
+    ) -> io::Result<()>;
+}
+
+// --- backup -------------------------------------------------------------------------------
+
+/// How a restic run ended, as the adapter classified it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResticExit {
+    Success,
+    /// Snapshot written, some files unreadable.
+    Partial,
+    NoRepository,
+    QuotaExhausted,
+    Failed(Option<i32>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupReport {
+    pub exit: ResticExit,
+    pub snapshot_id: Option<String>,
+    pub bytes_added: u64,
+    /// Last stderr line, for the run record.
+    pub last_error: Option<String>,
+}
+
+/// The restic repository of this machine (ADR-0002).
+pub trait Snapshots {
+    fn init(&self) -> Result<(), Error>;
+    fn backup(&self, dry_run: bool) -> Result<BackupReport, Error>;
+}

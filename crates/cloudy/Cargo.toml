@@ -1,0 +1,21 @@
+[package]
+name = "cloudy"
+description = "Personal backup and archive: CLI and adapters (rclone, restic, local files)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+cloudy-core.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+gethostname.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+toml.workspace = true
+trash.workspace = true
+
+[lints]
+workspace = true

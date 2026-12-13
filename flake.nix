@@ -18,14 +18,15 @@
       packages = forAll (pkgs: {
         default = pkgs.rustPlatform.buildRustPackage {
           pname = "cloudy";
-          version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
+          version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
           # Only Rust inputs: doc edits don't trigger rebuilds.
           src = pkgs.lib.fileset.toSource {
             root = ./.;
             fileset = pkgs.lib.fileset.unions [
               ./Cargo.toml
               ./Cargo.lock
-              ./src
+              ./clippy.toml
+              ./crates
               ./examples
             ];
           };
@@ -44,6 +45,26 @@
           meta.mainProgram = "cloudy";
         };
       });
+
+      # `nix flake check`: the build (with its tests) plus clippy with the
+      # workspace lints, which hold the core's no-IO rule (ADR-0010).
+      checks = forAll (
+        pkgs:
+        let
+          cloudy = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+        in
+        {
+          default = cloudy;
+          clippy = cloudy.overrideAttrs (old: {
+            pname = "cloudy-clippy";
+            nativeBuildInputs = old.nativeBuildInputs ++ [ pkgs.clippy ];
+            buildPhase = "cargo clippy --workspace --all-targets --offline -- -D warnings";
+            doCheck = false;
+            installPhase = "touch $out";
+            postInstall = "";
+          });
+        }
+      );
 
       homeModules.default = import ./nix/module.nix { inherit self; };
       homeManagerModules = self.homeModules;

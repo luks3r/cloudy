@@ -1,0 +1,482 @@
+//! rclone: provider flags, and the archive store (`ArchiveStore`).
+//!
+//! The store is encrypted by default through an on-the-fly rclone crypt
+//! layer; the obscured password reaches rclone via `RCLONE_CRYPT_PASSWORD`,
+//! never argv or rclone.conf (ADR-0006). All archive rclone IO goes through
+//! here.
+
+use std::{
+    io::Write,
+    path::Path,
+    process::{Command, Output, Stdio},
+};
+
+use anyhow::{Context, Result, ensure};
+use cloudy_core::{
+    config::{ArchiveConfig, Encryption},
+    ports::{ArchiveStore, Comparison, StoreError},
+    remote::Profile,
+    types::{ArchiveId, ArchivePath, Invalid, ShellCommand, WriterId},
+};
+
+use crate::state_file::random_hex;
+
+/// Flags for every rclone call to this provider (ADR-0001: quirks are data).
+pub const fn flags(profile: Profile) -> &'static [&'static str] {
+    match profile {
+        // Drive: 750 GB/day upload cap; fail fast instead of retrying forever.
+        Profile::Gdrive => &["--drive-stop-on-upload-limit", "--tpslimit", "10"],
+        // Proton: reverse-engineered API, keep request rate low.
+        Profile::ProtonDrive => &["--tpslimit", "4"],
+    }
+}
+
+/// Heuristic: rclone surfaces Drive's daily cap as a 403 rate-limit error
+/// mentioning upload limits.
+pub fn is_upload_limit(stderr: &str) -> bool {
+    let s = stderr.to_ascii_lowercase();
+    s.contains("upload limit") || s.contains("uploadlimitexceeded")
+}
+
+/// Archive identity marker (encrypted in crypt mode). Missing marker on a
+/// non-empty archive = wrong password: rclone crypt silently skips names it
+/// cannot decrypt. Its id also names the local journal.
+const ID_FILE: &str = ".cloudy/archive-id";
+const ID_PREFIX: &str = "cloudy-archive v1 ";
+/// One manifest mirror per machine: `<writer-id>.jsonl`.
+const MIRROR_DIR: &str = ".cloudy/manifests";
+/// rclone exit codes for "directory not found" / "file not found".
+const RCLONE_NOT_FOUND: [i32; 2] = [3, 4];
+
+pub struct RcloneStore {
+    /// Prefix for paths inside the archive, e.g. `:crypt,remote="gdrive:Archive":`.
+    root: String,
+    /// Underlying remote folder, e.g. `gdrive:Archive`.
+    raw_root: String,
+    /// Obscured crypt password; `None` = plaintext store.
+    crypt_password: Option<String>,
+    flags: &'static [&'static str],
+}
+
+impl RcloneStore {
+    pub fn open(cfg: &ArchiveConfig) -> Result<Self> {
+        let raw_root = format!("{}:{}", cfg.remote.rclone_remote, cfg.path);
+        let (root, crypt_password) = match &cfg.encryption {
+            Encryption::Crypt { password_command } => (
+                format!(":crypt,remote=\"{raw_root}\":"),
+                Some(obscure(&password(password_command)?)?),
+            ),
+            Encryption::Plain => (format!("{raw_root}/"), None),
+        };
+        Ok(Self {
+            root,
+            raw_root,
+            crypt_password,
+            flags: flags(cfg.remote.profile),
+        })
+    }
+
+    fn path(&self, rel: &str) -> String {
+        format!("{}{rel}", self.root)
+    }
+
+    fn rclone(&self, args: &[&str], stdin: Option<&[u8]>) -> Result<Output, StoreError> {
+        let mut cmd = Command::new("rclone");
+        cmd.args(self.flags).args(args);
+        if let Some(pw) = &self.crypt_password {
+            cmd.env("RCLONE_CRYPT_PASSWORD", pw);
+        }
+        cmd.stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        let io = |e: std::io::Error| StoreError::Failed(format!("rclone: {e}"));
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| StoreError::Failed(format!("spawn rclone (is it on PATH?): {e}")))?;
+        if let (Some(data), Some(mut pipe)) = (stdin, child.stdin.take()) {
+            pipe.write_all(data).map_err(io)?;
+        }
+        child.wait_with_output().map_err(io)
+    }
+
+    fn rclone_ok(&self, args: &[&str], stdin: Option<&[u8]>) -> Result<(), StoreError> {
+        let out = self.rclone(args, stdin)?;
+        if out.status.success() {
+            return Ok(());
+        }
+        let err = stderr_text(&out);
+        let msg = format!(
+            "rclone {}: {}",
+            args.first().unwrap_or(&""),
+            last_line(&err)
+        );
+        Err(if is_upload_limit(&err) {
+            StoreError::QuotaExhausted(msg)
+        } else {
+            StoreError::Failed(msg)
+        })
+    }
+
+    /// File contents; `None` if absent.
+    fn cat(&self, rel: &str) -> Result<Option<String>, StoreError> {
+        let out = self.rclone(&["cat", &self.path(rel)], None)?;
+        match out.status.code() {
+            Some(0) => String::from_utf8(out.stdout)
+                .map(Some)
+                .map_err(|_| StoreError::Failed(format!("{rel} is not UTF-8"))),
+            Some(c) if RCLONE_NOT_FOUND.contains(&c) => Ok(None),
+            _ => Err(StoreError::Failed(format!(
+                "rclone cat {rel}: {}",
+                last_line(&stderr_text(&out))
+            ))),
+        }
+    }
+
+    /// File names directly in `dir`; empty if the dir is absent.
+    fn list(&self, remote_dir: &str) -> Result<Vec<String>, StoreError> {
+        let out = self.rclone(
+            &["lsf", "--files-only", "--max-depth", "1", remote_dir],
+            None,
+        )?;
+        match out.status.code() {
+            Some(0) => Ok(String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(String::from)
+                .collect()),
+            Some(c) if RCLONE_NOT_FOUND.contains(&c) => Ok(Vec::new()),
+            _ => Err(StoreError::Failed(format!(
+                "rclone lsf: {}",
+                last_line(&stderr_text(&out))
+            ))),
+        }
+    }
+
+    fn raw_is_empty(&self) -> Result<bool, StoreError> {
+        let out = self.rclone(&["lsf", "--max-depth", "1", &self.raw_root], None)?;
+        match out.status.code() {
+            Some(0) => Ok(out.stdout.is_empty()),
+            Some(c) if RCLONE_NOT_FOUND.contains(&c) => Ok(true),
+            _ => Err(StoreError::Failed(format!(
+                "rclone lsf: {}",
+                last_line(&stderr_text(&out))
+            ))),
+        }
+    }
+}
+
+impl ArchiveStore for RcloneStore {
+    fn identify(&self, create: bool) -> Result<Option<ArchiveId>, StoreError> {
+        match self.cat(ID_FILE)? {
+            Some(body) => body
+                .trim()
+                .strip_prefix(ID_PREFIX)
+                .and_then(|id| id.parse().ok())
+                .map(Some)
+                .ok_or_else(|| {
+                    StoreError::Failed(format!("unrecognized {ID_FILE} in {}", self.raw_root))
+                }),
+            None if !self.raw_is_empty()? => Err(StoreError::WrongKey(self.raw_root.clone())),
+            None if create => {
+                let hex =
+                    random_hex(8).map_err(|e| StoreError::Failed(format!("random id: {e}")))?;
+                let id: ArchiveId = hex
+                    .parse()
+                    .map_err(|e: Invalid| StoreError::Failed(e.to_string()))?;
+                self.rclone_ok(
+                    &["rcat", &self.path(ID_FILE)],
+                    Some(format!("{ID_PREFIX}{id}\n").as_bytes()),
+                )?;
+                Ok(Some(id))
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn upload(&self, local: &Path, dest: &ArchivePath) -> Result<(), StoreError> {
+        let src = utf8(local)?;
+        self.rclone_ok(
+            &["copyto", "--immutable", src, &self.path(dest.as_str())],
+            None,
+        )
+    }
+
+    /// Hash check; for crypt, the re-encrypted local data against the stored
+    /// ciphertext. Names may differ (dedup): the check runs on a symlink
+    /// named like the remote object.
+    fn compare(&self, local: &Path, dest: &ArchivePath) -> Result<Comparison, StoreError> {
+        let (dir, name) = dest.split();
+        let fail = |e: std::io::Error| StoreError::Failed(format!("prepare check: {e}"));
+        let tmp = tempfile::tempdir().map_err(fail)?;
+        let link = tmp.path().join(name);
+        std::os::unix::fs::symlink(std::path::absolute(local).map_err(fail)?, &link)
+            .map_err(fail)?;
+        let check = if self.crypt_password.is_some() {
+            "cryptcheck"
+        } else {
+            "check"
+        };
+        // `--combined -`: one line per file on stdout: `= ` match, `* ` differ,
+        // `+ ` missing on remote, `! ` error. Exit code and stderr summary
+        // can't tell differences from errors ("0 differences found" + errors).
+        let out = self.rclone(
+            &[
+                check,
+                "--one-way",
+                "--copy-links",
+                "--combined",
+                "-",
+                utf8(&link)?,
+                &self.path(dir),
+            ],
+            None,
+        )?;
+        let report = String::from_utf8_lossy(&out.stdout);
+        let marks: Vec<&str> = report
+            .lines()
+            .filter(|l| l.get(2..) == Some(name))
+            .filter_map(|l| l.get(..2))
+            .collect();
+        let fail = |what: &str| {
+            StoreError::Failed(format!(
+                "rclone {check} {what} ({}): {}",
+                out.status,
+                last_line(&stderr_text(&out))
+            ))
+        };
+        match marks.as_slice() {
+            ["! "] => Err(fail("error")),
+            ["= "] if out.status.success() => Ok(Comparison::Match),
+            ["* "] => Ok(Comparison::Differ),
+            ["+ "] => Ok(Comparison::Missing),
+            _ => Err(fail("gave no result")),
+        }
+    }
+
+    fn download(&self, dest: &ArchivePath, local: &Path) -> Result<(), StoreError> {
+        self.rclone_ok(&["copyto", &self.path(dest.as_str()), utf8(local)?], None)
+    }
+
+    fn mirrors(&self) -> Result<Vec<String>, StoreError> {
+        let mut docs = Vec::new();
+        for name in self.list(&self.path(MIRROR_DIR))? {
+            if let Some(doc) = self.cat(&format!("{MIRROR_DIR}/{name}"))? {
+                docs.push(doc);
+            }
+        }
+        Ok(docs)
+    }
+
+    fn put_mirror(&self, writer: &WriterId, jsonl: &str) -> Result<(), StoreError> {
+        let path = self.path(&format!("{MIRROR_DIR}/{writer}.jsonl"));
+        self.rclone_ok(&["rcat", &path], Some(jsonl.as_bytes()))
+    }
+}
+
+fn utf8(p: &Path) -> Result<&str, StoreError> {
+    p.to_str()
+        .ok_or_else(|| StoreError::Failed(format!("non-UTF-8 path {}", p.display())))
+}
+
+fn stderr_text(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+fn last_line(text: &str) -> &str {
+    text.lines().last().unwrap_or("")
+}
+
+/// Run a password command; its stderr goes to ours (prompts, errors).
+pub fn password(cmd: &ShellCommand) -> Result<String> {
+    let out = Command::new("sh")
+        .args(["-c", cmd.as_str()])
+        .stderr(Stdio::inherit())
+        .output()
+        .context("run password_command")?;
+    ensure!(
+        out.status.success(),
+        "password_command failed: {}",
+        out.status
+    );
+    let pw = String::from_utf8(out.stdout)?
+        .trim_end_matches(['\n', '\r'])
+        .to_owned();
+    ensure!(!pw.is_empty(), "password_command printed nothing");
+    Ok(pw)
+}
+
+/// rclone's reversible obscuring, required for crypt passwords. Via stdin, not argv.
+fn obscure(pw: &str) -> Result<String> {
+    let mut child = Command::new("rclone")
+        .args(["obscure", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .context("spawn rclone obscure")?;
+    let mut stdin = child.stdin.take().context("rclone obscure stdin")?;
+    writeln!(stdin, "{pw}")?;
+    drop(stdin);
+    let out = child.wait_with_output()?;
+    ensure!(out.status.success(), "rclone obscure failed");
+    Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+}
+
+/// Archive config for a `:local:` connection-string remote at `root` (no
+/// rclone.conf), archiving `root`'s parent.
+#[cfg(test)]
+pub fn test_cfg(root: &Path, encrypt: bool) -> ArchiveConfig {
+    use cloudy_core::{
+        remote::Remote,
+        types::{AbsPath, Days, NonEmpty},
+    };
+    ArchiveConfig {
+        remote: Remote {
+            key: "x".into(),
+            rclone_remote: ":local".into(),
+            profile: Profile::Gdrive,
+        },
+        path: root.to_str().unwrap().parse().unwrap(),
+        encryption: if encrypt {
+            Encryption::Crypt {
+                password_command: "echo test-password".parse().unwrap(),
+            }
+        } else {
+            Encryption::Plain
+        },
+        sources: NonEmpty::try_from(vec![
+            AbsPath::try_from(root.parent().unwrap().to_path_buf()).unwrap(),
+        ])
+        .unwrap(),
+        min_age_days: Days(0),
+        partial_suffixes: vec![],
+        rules: vec![],
+    }
+}
+
+/// Real rclone against a `:local:` remote at `root`.
+#[cfg(test)]
+pub fn test_store(root: &Path, encrypt: bool) -> RcloneStore {
+    RcloneStore::open(&test_cfg(root, encrypt)).unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    fn dest(s: &str) -> ArchivePath {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn detects_drive_upload_limit() {
+        assert!(is_upload_limit(
+            "Fatal error: googleapi: Error 403: User rate limit exceeded, Upload limit reached"
+        ));
+        assert!(!is_upload_limit("connection reset by peer"));
+    }
+
+    fn check_compare(encrypt: bool) {
+        let d = tempfile::tempdir().unwrap();
+        let s = test_store(&d.path().join("remote"), encrypt);
+        let write = |name: &str, body: &str| {
+            let p = d.path().join(name);
+            fs::write(&p, body).unwrap();
+            p
+        };
+        s.upload(&write("a.pdf", "same"), &dest("Docs/a.pdf"))
+            .unwrap();
+        // Different basename, same content: matches.
+        assert_eq!(
+            s.compare(&write("b.pdf", "same"), &dest("Docs/a.pdf"))
+                .unwrap(),
+            Comparison::Match
+        );
+        // Same size, different content: differs.
+        assert_eq!(
+            s.compare(&write("c.pdf", "samf"), &dest("Docs/a.pdf"))
+                .unwrap(),
+            Comparison::Differ
+        );
+        // Missing file, missing dir: not an error.
+        assert_eq!(
+            s.compare(&d.path().join("b.pdf"), &dest("Docs/gone.pdf"))
+                .unwrap(),
+            Comparison::Missing
+        );
+        assert_eq!(
+            s.compare(&d.path().join("b.pdf"), &dest("Nope/gone.pdf"))
+                .unwrap(),
+            Comparison::Missing
+        );
+    }
+
+    #[test]
+    fn compare_plaintext() {
+        check_compare(false);
+    }
+
+    #[test]
+    fn compare_encrypted() {
+        check_compare(true);
+    }
+
+    #[test]
+    fn compare_reports_execution_errors() {
+        let d = tempfile::tempdir().unwrap();
+        let s = test_store(&d.path().join("remote"), false);
+        let f = d.path().join("a.pdf");
+        fs::write(&f, "x").unwrap();
+        // Unknown backend: rclone cannot run the check at all.
+        let broken = RcloneStore {
+            root: ":nosuchbackend:/x/".into(),
+            ..s
+        };
+        assert!(broken.compare(&f, &dest("Docs/a.pdf")).is_err());
+    }
+
+    #[test]
+    fn compare_reports_read_errors_not_mismatch() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let s = test_store(&d.path().join("remote"), false);
+        let f = d.path().join("a.pdf");
+        fs::write(&f, "x").unwrap();
+        s.upload(&f, &dest("Docs/a.pdf")).unwrap();
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o000)).unwrap();
+        let r = s.compare(&f, &dest("Docs/a.pdf"));
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(r.is_err(), "{r:?}");
+    }
+
+    #[test]
+    fn identify_detects_wrong_password() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("remote");
+        let id = test_store(&root, true).identify(true).unwrap().unwrap();
+        assert_eq!(test_store(&root, true).identify(false).unwrap(), Some(id));
+        let mut wrong = test_store(&root, true);
+        wrong.crypt_password = Some(obscure("other").unwrap());
+        assert!(matches!(
+            wrong.identify(false),
+            Err(StoreError::WrongKey(_))
+        ));
+    }
+
+    #[test]
+    fn mirrors_are_separate_documents() {
+        let d = tempfile::tempdir().unwrap();
+        let s = test_store(&d.path().join("remote"), true);
+        assert!(s.mirrors().unwrap().is_empty());
+        // An unterminated last line must not swallow the next machine's first.
+        s.put_mirror(&"aa".parse().unwrap(), "{\"x\":1}").unwrap();
+        s.put_mirror(&"bb".parse().unwrap(), "{\"y\":2}\n").unwrap();
+        let mut docs = s.mirrors().unwrap();
+        docs.sort();
+        assert_eq!(docs, ["{\"x\":1}", "{\"y\":2}\n"]);
+    }
+}

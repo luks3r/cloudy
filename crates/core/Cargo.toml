@@ -1,0 +1,19 @@
+[package]
+name = "cloudy-core"
+description = "cloudy domain, ports and use cases; no IO (ADR-0010)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+# Only pure dependencies here: anything that touches the system belongs in
+# crates/cloudy.
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+toml.workspace = true
+
+[lints]
+workspace = true

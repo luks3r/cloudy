@@ -1,6 +1,6 @@
 # 0009 Archive rules
 
-Status: accepted
+Status: superseded by 0011
 
 Context: Not everything in Downloads deserves remote space: git repos already live on remotes; installers (DMG, PKG…) are re-downloadable. Users need their own exclusions and exceptions without restating defaults.
 

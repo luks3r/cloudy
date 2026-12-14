@@ -672,7 +672,7 @@ pub fn bring_back<S: ArchiveStore, L: LocalFiles>(
         .ctx(|| format!("read {}", at.display()))?
         .ok_or_else(|| Error::Other("not a link into the archive".into()))?;
     let entry = in_manifest(known, &dest)?;
-    files.replace_link(at, entry.modified, now, &mut |tmp| {
+    files.replace_link(at, &dest, entry.modified, now, &mut |tmp| {
         fetch_checked(store, files, entry, tmp)
     })?;
     Ok(dest)
@@ -841,6 +841,7 @@ mod tests {
         fn replace_link(
             &self,
             at: &Path,
+            _: &ArchivePath,
             modified: Option<u64>,
             now: u64,
             fill: &mut dyn FnMut(&Path) -> Result<(), Error>,

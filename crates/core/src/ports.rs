@@ -268,12 +268,13 @@ pub trait LocalFiles {
     fn link_dest(&self, at: &Path) -> io::Result<Option<ArchivePath>>;
     /// Put the item `fill` writes and checks into a temp path beside `at`
     /// in place of the link there, atomically and only while `at` is still
-    /// that link; with mtime `modified` if given (else as downloaded),
+    /// a link to `dest`; with mtime `modified` if given (else as downloaded),
     /// marked as brought back at `now` (ADR-0024). Leaves nothing behind
-    /// on failure.
+    /// on failure, except what it cannot prove is its own.
     fn replace_link(
         &self,
         at: &Path,
+        dest: &ArchivePath,
         modified: Option<u64>,
         now: u64,
         fill: &mut dyn FnMut(&Path) -> Result<(), Error>,

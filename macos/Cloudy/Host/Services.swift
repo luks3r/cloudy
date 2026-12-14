@@ -46,15 +46,14 @@ final class Services: NSObject {
         }
     }
 
-    /// Run cloudy, found on the login shell's PATH (wherever it is
-    /// installed); exit status and stderr.
+    /// Run cloudy through the login shell, so it finds cloudy and what
+    /// cloudy runs (rclone) wherever they are installed; exit status and
+    /// stderr. Paths go as separate arguments, never into the script.
     static func cloudy(_ args: [String]) -> (Int32, String) {
         let shell = getpwuid(getuid()).map { String(cString: $0.pointee.pw_shell) } ?? "/bin/zsh"
-        let (found, path, _) = output(shell, ["-l", "-c", "command -v cloudy"])
-        let exe = path.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard found == 0, exe.hasPrefix("/") else { return (127, "cloudy not found on the PATH of \(shell) -l") }
-        let (status, _, err) = output(exe, args)
-        return (status, err)
+        let script = "command -v cloudy >/dev/null || exit 127; exec cloudy \"$@\""
+        let (status, _, err) = output(shell, ["-l", "-c", script, "cloudy"] + args)
+        return status == 127 ? (127, "cloudy not found on the PATH of \(shell) -l") : (status, err)
     }
 
     private static func output(_ exe: String, _ args: [String]) -> (Int32, String, String) {

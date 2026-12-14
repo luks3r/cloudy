@@ -11,8 +11,11 @@ rm -rf build && mkdir -p "$APP/Contents/MacOS" "$EXT/Contents/MacOS"
 TARGET="-target arm64-apple-macos14"
 
 xcrun swiftc $TARGET -O -parse-as-library -application-extension -module-name CloudySpikeExt \
-  -Xlinker -e -Xlinker _NSExtensionMain Ext/Extension.swift -o "$EXT/Contents/MacOS/CloudySpikeExt"
+  -Xlinker -e -Xlinker _NSExtensionMain Ext/*.swift -o "$EXT/Contents/MacOS/CloudySpikeExt"
 xcrun swiftc $TARGET -O Host/main.swift -o "$APP/Contents/MacOS/CloudySpike"
+# Stand-in for the Nix-built cloudy: outside the app, ad-hoc signed.
+xcrun swiftc $TARGET -O Server/main.swift -o build/cloudy-spike-server
+codesign --force -s - build/cloudy-spike-server
 
 plist() { # file key-value pairs as plutil -insert args
   f=$1; shift; plutil -create xml1 "$f"

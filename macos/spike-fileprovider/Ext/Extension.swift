@@ -43,6 +43,7 @@ final class Extension: NSObject, NSFileProviderReplicatedExtension {
         self.domain = domain
         super.init()
         log.notice("init domain \(domain.identifier.rawValue, privacy: .public)")
+        DispatchQueue.global().async { runProbes() }
     }
 
     func invalidate() { log.notice("invalidate") }

@@ -18,5 +18,9 @@ tempfile.workspace = true
 toml.workspace = true
 trash.workspace = true
 
+# XPC listener for `cloudy serve` (ADR-0020).
+[target.'cfg(target_os = "macos")'.dependencies]
+block2.workspace = true
+
 [lints]
 workspace = true

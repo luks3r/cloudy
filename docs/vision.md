@@ -29,7 +29,7 @@ Autonomous personal data management across devices and remotes: backup, archive,
 3. macOS TCC wrapper app (stable identity for Downloads/Documents access). ✓ ADR-0008
 4. Proton Drive profile.
 5. Hydration: `cloudy mount` (rclone mount / nfsmount) ✓; organize integration; catalog, search.
-6. macOS native hydration: File Provider extension, free signing works (ADR-0018). Gate for archiving real Downloads.
+6. macOS native hydration: File Provider extension, free signing works (ADR-0018); read-only Archive domain built (ADR-0020). Gate for archiving real Downloads.
 7. Several targets (second backup copy, second archive destination); Nextcloud profile; Immich for photos. ADR-0016.
 
 ## Constraints

@@ -1,6 +1,6 @@
 # 0018 macOS hydration: File Provider extension, free signing
 
-Status: accepted (spike done; nothing built)
+Status: accepted (read-only domain built: ADR-0020)
 
 Context: The user archives real Downloads only once access feels like iCloud: placeholders, download on open, evict, Finder badges. Zero-cost rule: no paid Apple Developer account. Spike: `macos/spike-fileprovider/`.
 

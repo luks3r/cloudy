@@ -16,6 +16,9 @@ archive: lock ─▶ quota check ─▶ identify (.cloudy/archive-id) ─▶ pla
          ─▶ cryptcheck = Verified ─▶ claim (rename + identity) ─▶ journal append+fsync
          = Recorded ─▶ OS trash
          ─▶ mirror journal to .cloudy/manifests/<writer-id>.jsonl (one document per machine)
+files:   Finder ─▶ Cloudy.app extension (sandboxed) ─XPC dev.cloudy.serve─▶ launchd starts
+         cloudy serve on demand (exits idle) ─▶ manifest tree (cached 60 s) | rclone lsf
+         inside archived folders | rclone cat into the extension's fd, hash-checked (ADR-0020)
 mount:   cloudy mount ─▶ exec rclone nfsmount (macOS) | mount (Linux) of the whole :crypt
          namespace at archive.mount.point; launchd KeepAlive / systemd Restart
 backup:  lock ─▶ quota check ─▶ probe (password, cat config; offline = skipped)
@@ -41,11 +44,13 @@ state: ~/.local/state/cloudy/{state.json, lock, writer-id, canary, archive-<id>.
 | `state` | run history, backup marks (last success/prune/check, canary), quota: 24 h block after a provider refusal, else upload ledger |
 | `ports` | `ArchiveStore`, `LocalFiles`, `StateStore`, `Snapshots`, `Clock`, `Progress` (steps, items; ADR-0017); proof tokens `Verified`, `Recorded` |
 | `archive` | use cases: `plan`, `open`, `run`, `get`, `verify_item` |
+| `browse` | archive as a read-only tree for Finder: `children`, `item`, `fetch`, sync `anchor` |
 | `backup` | use case: `run` (probe, snapshot, upkeep), `alert`, `health` |
 
 | Adapter (`crates/cloudy`) | Implements |
 |---|---|
-| `rclone` | `ArchiveRemote` (crypt keys in env), `ArchiveStore` (prefix, archive id/key check, upload with live stats, compare/download, mirrors); provider flags |
+| `rclone` | `ArchiveRemote` (crypt keys in env), `ArchiveStore` (prefix, archive id/key check, upload with live stats, compare/download, list/read, mirrors); provider flags |
+| `serve`, `xpc` | macOS `cloudy serve`: requests from the Finder extension; Mach service listener (the only `unsafe` code) |
 | `mount` | `cloudy mount`: stale-mount cleanup, exec rclone with VFS cache |
 | `restic` | `Snapshots` (command, JSON status + summary, JSON stderr to text, exit classification, canary, marker excludes) |
 | `local` | `LocalFiles` (scan, hash, claim/restore, OS trash, safe download target) |
@@ -58,11 +63,12 @@ state: ~/.local/state/cloudy/{state.json, lock, writer-id, canary, archive-<id>.
 | `main` | CLI (clap), summary on a terminal / JSON otherwise (`--json`), exit codes |
 
 ## CLI
-`archive plan|run|find|get` · `backup run|restore` · `init` (restic repo) · `restic [--host H] <args>` · `mount` · `setup` · `doctor` · `status` · `health` · `config show`
+`archive plan|run|find|get` · `backup run|restore` · `init` (restic repo) · `restic [--host H] <args>` · `mount` · `serve` (macOS) · `setup` · `doctor` · `status` · `health` · `config show`
 
 ## External
 - `restic`, `rclone`, `fzf` on PATH (Nix wrapper provides them).
 - macOS: `macos/CloudyRunner` (C, Xcode-built, user-installed; steps: `macos-runner.md`).
+- macOS: `macos/Cloudy` (Swift host + File Provider extension, `swiftc` + free signing, user-installed; steps: `macos-files.md`).
 - `rclone.conf` mutable (OAuth refresh), mode 0600; holds only the base remote (made by `cloudy setup` or by hand). Crypt is built per call.
 - Secrets: Proton Pass item (source) ─`setup`─▶ Keychain / Secret Service ◀─ `*_command` at run time.
 
@@ -76,4 +82,4 @@ state: ~/.local/state/cloudy/{state.json, lock, writer-id, canary, archive-<id>.
 - Stale-file handling for rule-skipped entries (organize-style move to a local folder, or trash; needs its own ADR) + desktop notification.
 - Proton Drive profile tuning.
 - Several targets and app services (Immich): direction in ADR-0016.
-- macOS File Provider extension (ADR-0018/0019), phase 1: read-only Cloudy domain from the manifest, `cloudy serve` over XPC (Rust XPC FFI vs Swift shim open). Placement vs `~/Downloads` open.
+- Finder, phase 2: `archive run` signals the domain so new items show at once; badges while archiving; placement vs `~/Downloads` (alias?) open. Phase 3: writes from Finder (needs an ADR). Phase 4: packaging, cert renewal check in `doctor`.

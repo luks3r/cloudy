@@ -14,6 +14,7 @@ rust-version = "1.89"
 [workspace.dependencies]
 cloudy-core = { path = "crates/core" }
 anyhow = "1.0.105"
+block2 = "0.6.2"
 clap = { version = "4.6.10", features = ["derive"] }
 gethostname = "1.1.0"
 indicatif = "0.18.6"
@@ -26,7 +27,8 @@ toml = "1.2.3"
 trash = "5.4.0"
 
 [workspace.lints.rust]
-unsafe_code = "forbid"
+# Denied everywhere; only `crates/cloudy/src/xpc.rs` (Apple's C XPC API) allows it.
+unsafe_code = "deny"
 
 # Turn runtime surprises into build errors: no panicking shortcuts outside
 # tests (clippy.toml allows them there), no lossy casts, no `_` arm that

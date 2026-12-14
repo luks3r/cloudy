@@ -1,0 +1,173 @@
+// Read-only File Provider domain over the cloudy archive (ADR-0018,
+// ADR-0020). Every answer comes from `cloudy serve`; an item's identifier
+// is its archive path, the root is "".
+import FileProvider
+import OSLog
+import UniformTypeIdentifiers
+
+let log = Logger(subsystem: "dev.cloudy.app", category: "files")
+
+func identifier(_ path: String) -> NSFileProviderItemIdentifier {
+    path.isEmpty ? .rootContainer : NSFileProviderItemIdentifier(path)
+}
+
+/// Archive path of an item; nil for the system's own containers.
+func archivePath(_ id: NSFileProviderItemIdentifier) -> String? {
+    switch id {
+    case .rootContainer: return ""
+    case .trashContainer, .workingSet: return nil
+    default: return id.rawValue
+    }
+}
+
+final class Item: NSObject, NSFileProviderItem {
+    let node: Node
+    init(_ node: Node) { self.node = node }
+
+    var itemIdentifier: NSFileProviderItemIdentifier { identifier(node.id) }
+    var parentItemIdentifier: NSFileProviderItemIdentifier { identifier(node.parent) }
+    var filename: String { node.id.isEmpty ? "Archive" : node.name }
+    var contentType: UTType {
+        node.folder ? .folder : (UTType(filenameExtension: (node.name as NSString).pathExtension) ?? .data)
+    }
+    var documentSize: NSNumber? { node.folder ? nil : NSNumber(value: node.size) }
+    var creationDate: Date? { Date(timeIntervalSince1970: TimeInterval(node.modified)) }
+    var contentModificationDate: Date? { creationDate }
+    var capabilities: NSFileProviderItemCapabilities {
+        node.folder ? [.allowsReading, .allowsContentEnumerating] : [.allowsReading]
+    }
+    // Download on open; "Remove Download" frees the space again.
+    var contentPolicy: NSFileProviderContentPolicy { .downloadLazily }
+    var itemVersion: NSFileProviderItemVersion {
+        let content = node.folder ? "folder" : node.version
+        return NSFileProviderItemVersion(contentVersion: Data(content.utf8),
+                                         metadataVersion: Data("\(content) \(node.size) \(node.modified)".utf8))
+    }
+}
+
+let unsupported = NSError(domain: NSCocoaErrorDomain, code: NSFeatureUnsupportedError)
+
+final class Extension: NSObject, NSFileProviderReplicatedExtension {
+    let domain: NSFileProviderDomain
+
+    required init(domain: NSFileProviderDomain) {
+        self.domain = domain
+        super.init()
+    }
+
+    func invalidate() {}
+
+    func item(for identifier: NSFileProviderItemIdentifier, request: NSFileProviderRequest,
+              completionHandler: @escaping (NSFileProviderItem?, Error?) -> Void) -> Progress {
+        guard let path = archivePath(identifier) else {
+            completionHandler(nil, NSError.fileProviderErrorForNonExistentItem(withIdentifier: identifier))
+            return Progress()
+        }
+        Serve.call("item", path, as: Node.self) { r in
+            switch r {
+            case .success(let n): completionHandler(Item(n), nil)
+            case .failure(let e): completionHandler(nil, e.nsError(identifier))
+            }
+        }
+        return Progress()
+    }
+
+    func fetchContents(for itemIdentifier: NSFileProviderItemIdentifier, version requestedVersion: NSFileProviderItemVersion?,
+                       request: NSFileProviderRequest,
+                       completionHandler: @escaping (URL?, NSFileProviderItem?, Error?) -> Void) -> Progress {
+        guard let path = archivePath(itemIdentifier) else {
+            completionHandler(nil, nil, NSError.fileProviderErrorForNonExistentItem(withIdentifier: itemIdentifier))
+            return Progress()
+        }
+        let url: URL
+        let handle: FileHandle
+        do {
+            url = try NSFileProviderManager(for: domain)!.temporaryDirectoryURL().appendingPathComponent(UUID().uuidString)
+            FileManager.default.createFile(atPath: url.path, contents: nil)
+            handle = try FileHandle(forWritingTo: url)
+        } catch {
+            completionHandler(nil, nil, error)
+            return Progress()
+        }
+        log.notice("fetch \(path, privacy: .public)")
+        Serve.call("fetch", path, fd: handle.fileDescriptor, as: Node.self) { r in
+            try? handle.close()
+            switch r {
+            case .success(let n): completionHandler(url, Item(n), nil)
+            case .failure(let e):
+                try? FileManager.default.removeItem(at: url)
+                log.error("fetch \(path, privacy: .public) failed: \(String(describing: e), privacy: .public)")
+                completionHandler(nil, nil, e.nsError(itemIdentifier))
+            }
+        }
+        return Progress()
+    }
+
+    // Read-only in phase 1: items do not offer writing, renaming or deleting.
+    func createItem(basedOn itemTemplate: NSFileProviderItem, fields: NSFileProviderItemFields, contents url: URL?,
+                    options: NSFileProviderCreateItemOptions, request: NSFileProviderRequest,
+                    completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?) -> Void) -> Progress {
+        completionHandler(nil, [], false, unsupported)
+        return Progress()
+    }
+
+    func modifyItem(_ item: NSFileProviderItem, baseVersion version: NSFileProviderItemVersion,
+                    changedFields: NSFileProviderItemFields, contents newContents: URL?,
+                    options: NSFileProviderModifyItemOptions, request: NSFileProviderRequest,
+                    completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?) -> Void) -> Progress {
+        completionHandler(nil, [], false, unsupported)
+        return Progress()
+    }
+
+    func deleteItem(identifier: NSFileProviderItemIdentifier, baseVersion version: NSFileProviderItemVersion,
+                    options: NSFileProviderDeleteItemOptions, request: NSFileProviderRequest,
+                    completionHandler: @escaping (Error?) -> Void) -> Progress {
+        completionHandler(unsupported)
+        return Progress()
+    }
+
+    func enumerator(for containerItemIdentifier: NSFileProviderItemIdentifier,
+                    request: NSFileProviderRequest) throws -> NSFileProviderEnumerator {
+        Enumerator(archivePath(containerItemIdentifier))
+    }
+}
+
+/// A folder's items; `path == nil` is the working set or the trash, both
+/// empty here.
+/// Changes are not itemized: a new anchor makes the system enumerate again.
+final class Enumerator: NSObject, NSFileProviderEnumerator {
+    let path: String?
+    init(_ path: String?) { self.path = path }
+    func invalidate() {}
+
+    func enumerateItems(for observer: NSFileProviderEnumerationObserver, startingAt page: NSFileProviderPage) {
+        guard let path else { observer.finishEnumerating(upTo: nil); return }
+        Serve.call("list", path, as: Listing.self) { r in
+            switch r {
+            case .success(let l):
+                observer.didEnumerate(l.items.map(Item.init))
+                observer.finishEnumerating(upTo: nil)
+            case .failure(let e): observer.finishEnumeratingWithError(e.nsError(identifier(path)))
+            }
+        }
+    }
+
+    func enumerateChanges(for observer: NSFileProviderChangeObserver, from anchor: NSFileProviderSyncAnchor) {
+        Serve.call("anchor", "", as: Anchor.self) { r in
+            switch r {
+            case .success(let now) where Data(now.anchor.utf8) == anchor.rawValue || self.path == nil:
+                observer.finishEnumeratingChanges(upTo: NSFileProviderSyncAnchor(Data(now.anchor.utf8)), moreComing: false)
+            case .success:
+                observer.finishEnumeratingWithError(NSError(domain: NSFileProviderErrorDomain,
+                                                            code: NSFileProviderError.syncAnchorExpired.rawValue))
+            case .failure(let e): observer.finishEnumeratingWithError(e.nsError(identifier(self.path ?? "")))
+            }
+        }
+    }
+
+    func currentSyncAnchor(completionHandler: @escaping (NSFileProviderSyncAnchor?) -> Void) {
+        Serve.call("anchor", "", as: Anchor.self) { r in
+            completionHandler((try? r.get()).map { NSFileProviderSyncAnchor(Data($0.anchor.utf8)) })
+        }
+    }
+}

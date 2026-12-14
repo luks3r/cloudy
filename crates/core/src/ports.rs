@@ -87,6 +87,16 @@ pub enum StoreError {
     Failed(String),
 }
 
+/// One entry inside an archived folder, as the store lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listed {
+    pub name: String,
+    pub folder: bool,
+    pub size: u64,
+    /// Unix seconds.
+    pub modified: u64,
+}
+
 /// The archive file store (ADR-0006). Encryption is the adapter's business.
 /// An archived item is a file or a whole folder (ADR-0015).
 pub trait ArchiveStore {
@@ -99,6 +109,11 @@ pub trait ArchiveStore {
     /// every local file has an equal copy under `dest`.
     fn compare(&self, local: &Path, dest: &ArchivePath) -> Result<Comparison, StoreError>;
     fn download(&self, dest: &ArchivePath, local: &Path, folder: bool) -> Result<(), StoreError>;
+    /// Entries directly inside `dir`: an archived folder or a folder in one.
+    fn list(&self, dir: &ArchivePath) -> Result<Vec<Listed>, StoreError>;
+    /// Stream a file's content into `out`; returns the SHA-256 of what was
+    /// written.
+    fn read(&self, path: &ArchivePath, out: &mut dyn io::Write) -> Result<Sha256, StoreError>;
     /// Every machine's manifest mirror, one document each.
     fn mirrors(&self) -> Result<Vec<String>, StoreError>;
     fn put_mirror(&self, writer: &WriterId, jsonl: &str) -> Result<(), StoreError>;

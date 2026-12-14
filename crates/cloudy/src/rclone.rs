@@ -6,7 +6,7 @@
 //! archive rclone IO goes through here, the mount included.
 
 use std::{
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     path::Path,
     process::{Command, ExitStatus, Output, Stdio},
 };
@@ -14,10 +14,11 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use cloudy_core::{
     config::{ArchiveConfig, Encryption},
-    ports::{ArchiveStore, Comparison, StoreError},
+    ports::{ArchiveStore, Comparison, Listed, StoreError},
     remote::Profile,
-    types::{ArchiveId, ArchivePath, Invalid, ShellCommand, WriterId},
+    types::{ArchiveId, ArchivePath, Invalid, Sha256, ShellCommand, WriterId},
 };
+use sha2::Digest;
 
 use serde::Deserialize;
 
@@ -221,7 +222,7 @@ impl RcloneStore {
     }
 
     /// File names directly in `dir`; empty if the dir is absent.
-    fn list(&self, remote_dir: &str) -> Result<Vec<String>, StoreError> {
+    fn file_names(&self, remote_dir: &str) -> Result<Vec<String>, StoreError> {
         let out = self.rclone(
             &["lsf", "--files-only", "--max-depth", "1", remote_dir],
             None,
@@ -409,9 +410,70 @@ impl ArchiveStore for RcloneStore {
         }
     }
 
+    fn list(&self, dir: &ArchivePath) -> Result<Vec<Listed>, StoreError> {
+        let out = self.rclone(
+            &[
+                "lsf",
+                "--format",
+                "tsp",
+                "--separator",
+                "/",
+                "--time-format",
+                "unix",
+                &self.path(dir.as_str()),
+            ],
+            None,
+        )?;
+        failure(&["lsf"], out.status, &stderr_text(&out))?;
+        Ok(String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(parse_lsf)
+            .collect())
+    }
+
+    fn read(&self, path: &ArchivePath, out: &mut dyn Write) -> Result<Sha256, StoreError> {
+        let mut cmd = self.remote.command();
+        cmd.args(["cat", &self.path(path.as_str())])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let io = |e: std::io::Error| StoreError::Failed(format!("rclone cat: {e}"));
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| StoreError::Failed(format!("spawn rclone (is it on PATH?): {e}")))?;
+        // Drain stderr alongside, so a chatty rclone cannot block on it.
+        let stderr = child.stderr.take().map(|mut pipe| {
+            std::thread::spawn(move || {
+                let mut text = String::new();
+                let _ = pipe.read_to_string(&mut text);
+                text
+            })
+        });
+        let mut hash = sha2::Sha256::new();
+        // Dropping the pipe on a write error stops rclone (EPIPE).
+        let copied = child.stdout.take().map_or(Ok(()), |mut pipe| {
+            let mut buf = vec![0u8; 1 << 16];
+            loop {
+                match pipe.read(&mut buf)? {
+                    0 => return out.flush(),
+                    n => {
+                        let chunk = buf.get(..n).unwrap_or_default();
+                        hash.update(chunk);
+                        out.write_all(chunk)?;
+                    }
+                }
+            }
+        });
+        let status = child.wait().map_err(io)?;
+        let err = stderr.and_then(|t| t.join().ok()).unwrap_or_default();
+        failure(&["cat"], status, &err)?;
+        copied.map_err(io)?;
+        Ok(Sha256::from_bytes(hash.finalize().into()))
+    }
+
     fn mirrors(&self) -> Result<Vec<String>, StoreError> {
         let mut docs = Vec::new();
-        for name in self.list(&self.path(MIRROR_DIR))? {
+        for name in self.file_names(&self.path(MIRROR_DIR))? {
             if let Some(doc) = self.cat(&format!("{MIRROR_DIR}/{name}"))? {
                 docs.push(doc);
             }
@@ -423,6 +485,22 @@ impl ArchiveStore for RcloneStore {
         let path = self.path(&format!("{MIRROR_DIR}/{writer}.jsonl"));
         self.rclone_ok(&["rcat", &path], Some(jsonl.as_bytes()))
     }
+}
+
+/// One `lsf --format tsp --separator /` line: `<unix mtime>/<size>/<name>`,
+/// folders with a trailing `/` (size -1). Names cannot hold `/`.
+fn parse_lsf(line: &str) -> Option<Listed> {
+    let mut parts = line.splitn(3, '/');
+    let modified = parts.next()?.parse().ok()?;
+    let size: i64 = parts.next()?.parse().ok()?;
+    let rest = parts.next()?;
+    let (name, folder) = rest.strip_suffix('/').map_or((rest, false), |n| (n, true));
+    (!name.is_empty()).then(|| Listed {
+        name: name.to_owned(),
+        folder,
+        size: u64::try_from(size).unwrap_or(0),
+        modified,
+    })
 }
 
 /// `Ok` on success, else the error named by rclone's last log line.
@@ -724,5 +802,57 @@ mod tests {
         let mut docs = s.mirrors().unwrap();
         docs.sort();
         assert_eq!(docs, ["{\"x\":1}", "{\"y\":2}\n"]);
+    }
+
+    #[test]
+    fn lists_and_reads_inside_archived_folders() {
+        for encrypt in [true, false] {
+            let d = tempfile::tempdir().unwrap();
+            let src = d.path().join("proj");
+            fs::create_dir_all(src.join("sub")).unwrap();
+            fs::write(src.join("README"), "hello").unwrap();
+            fs::write(src.join("sub/n.txt"), "n").unwrap();
+            let s = test_store(&d.path().join("remote"), encrypt);
+            s.upload(&src, &dest("Folders/2026-01/proj")).unwrap();
+
+            let mut top = s.list(&dest("Folders/2026-01/proj")).unwrap();
+            top.sort_by(|a, b| a.name.cmp(&b.name));
+            let shape: Vec<_> = top
+                .iter()
+                .map(|l| (l.name.as_str(), l.folder, l.size))
+                .collect();
+            assert_eq!(shape, [("README", false, 5), ("sub", true, 0)]);
+            assert!(top.iter().all(|l| l.modified > 1_700_000_000));
+
+            let mut out = Vec::new();
+            let sha = s
+                .read(&dest("Folders/2026-01/proj/sub/n.txt"), &mut out)
+                .unwrap();
+            assert_eq!(out, b"n");
+            assert_eq!(sha, Sha256::from_bytes(sha2::Sha256::digest(b"n").into()));
+            assert!(
+                s.read(&dest("Folders/2026-01/proj/nope"), &mut Vec::new())
+                    .is_err()
+            );
+            assert!(s.list(&dest("Nope")).is_err());
+        }
+    }
+
+    #[test]
+    fn lsf_lines() {
+        assert_eq!(
+            parse_lsf("1797209281/-1/sub/"),
+            Some(Listed {
+                name: "sub".into(),
+                folder: true,
+                size: 0,
+                modified: 1_797_209_281
+            })
+        );
+        assert_eq!(
+            parse_lsf("5/3/a,b c.txt").map(|l| l.name),
+            Some("a,b c.txt".into())
+        );
+        assert_eq!(parse_lsf("garbage"), None);
     }
 }

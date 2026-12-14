@@ -19,3 +19,4 @@
 | [0015](0015-archive-folders.md) | Archive whole folders as one unit (tree fingerprint, tree hash) | accepted |
 | [0016](0016-targets-and-services.md) | Several targets; rclone providers as data, per-target encryption, services (Immich) as a new port | accepted (direction) |
 | [0017](0017-progress-output.md) | Progress port; summary on a terminal, JSON otherwise | accepted |
+| [0018](0018-macos-file-provider.md) | macOS hydration: File Provider extension signed with a free Apple Development cert | accepted (spike) |

@@ -25,6 +25,33 @@ use crate::{
     types::{ArchiveId, ArchivePath, RelPath, Sha256, WriterId},
 };
 
+// --- progress ---------------------------------------------------------------------
+
+/// What a run is doing, for whoever watches (ADR-0017). Byte-level transfer
+/// progress stays inside the adapters that see it (restic, rclone).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Event<'a> {
+    /// A phase starts: "probing repository", "pruning".
+    Step(&'a str),
+    /// Work on one archive item starts: `n` of `of` with the same `verb`.
+    Item {
+        verb: &'a str,
+        n: usize,
+        of: usize,
+        path: &'a Path,
+        size: u64,
+    },
+}
+
+/// Receives `Event`s. Reporting never fails or slows a run; `()` ignores them.
+pub trait Progress {
+    fn event(&self, e: Event<'_>);
+}
+
+impl Progress for () {
+    fn event(&self, _: Event<'_>) {}
+}
+
 // --- time -------------------------------------------------------------------------
 
 pub trait Clock {

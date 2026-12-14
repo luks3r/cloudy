@@ -7,7 +7,7 @@
 use crate::{
     config::{BackupConfig, Maintenance},
     error::{Error, IoContext},
-    ports::{Clock, Probe, ResticExit, Snapshots, StateStore},
+    ports::{Clock, Event, Probe, Progress, ResticExit, Snapshots, StateStore},
     state::{BackupMarks, Job, Outcome, Run, State},
     types::{Days, ago},
 };
@@ -15,17 +15,19 @@ use crate::{
 /// Run a backup unless the provider refused uploads recently or the
 /// repository cannot be reached. A dry run changes nothing, the run history
 /// included.
-pub fn run<B, St, C>(
+pub fn run<B, St, C, P>(
     cfg: &BackupConfig,
     snapshots: &B,
     state: &St,
     clock: &C,
+    progress: &P,
     dry_run: bool,
 ) -> Result<Run, Error>
 where
     B: Snapshots,
     St: StateStore,
     C: Clock,
+    P: Progress,
 {
     let guard = state.lock().ctx(|| "acquire job lock".into())?;
     let mut st = state.load(&guard).ctx(|| "load state".into())?;
@@ -40,6 +42,7 @@ where
     let run = if let Some(msg) = st.quota_check(&cfg.remote, started) {
         skip(msg)
     } else {
+        progress.event(Event::Step("probing repository"));
         match snapshots.probe() {
             Probe::Unreachable(e) => skip(format!("repository unreachable (offline?): {e}")),
             Probe::PasswordUnavailable(e) => {
@@ -47,7 +50,7 @@ where
             }
             Probe::NoRepository => fail("repository missing; run `cloudy init`"),
             Probe::WrongPassword => fail("the password does not open the repository"),
-            Probe::Ready => snapshot(cfg, snapshots, &mut st, clock, started, dry_run)?,
+            Probe::Ready => snapshot(cfg, snapshots, &mut st, clock, progress, started, dry_run)?,
         }
     };
     if !dry_run {
@@ -57,15 +60,17 @@ where
     Ok(run)
 }
 
-fn snapshot<B: Snapshots, C: Clock>(
+fn snapshot<B: Snapshots, C: Clock, P: Progress>(
     cfg: &BackupConfig,
     snapshots: &B,
     st: &mut State,
     clock: &C,
+    progress: &P,
     started: u64,
     dry_run: bool,
 ) -> Result<Run, Error> {
     let canary = format!("cloudy canary {started}\n");
+    progress.event(Event::Step("backing up"));
     let r = snapshots.backup(dry_run, &canary)?;
     let mut outcome = outcome(r.exit);
     if outcome == Outcome::QuotaExhausted && !dry_run {
@@ -82,7 +87,7 @@ fn snapshot<B: Snapshots, C: Clock>(
     if !dry_run && matches!(outcome, Outcome::Success | Outcome::Partial) {
         st.backup.last_success = Some(clock.now());
         st.backup.canary = Some(canary);
-        let problems = upkeep(&cfg.maintenance, snapshots, &mut st.backup, clock);
+        let problems = upkeep(&cfg.maintenance, snapshots, &mut st.backup, clock, progress);
         if !problems.is_empty() {
             outcome = Outcome::Failed;
             message = Some(
@@ -111,11 +116,12 @@ fn due(last: Option<u64>, every: Days, now: u64) -> bool {
 }
 
 /// Prune and check when due; returns what went wrong.
-fn upkeep<B: Snapshots, C: Clock>(
+fn upkeep<B: Snapshots, C: Clock, P: Progress>(
     m: &Maintenance,
     snapshots: &B,
     marks: &mut BackupMarks,
     clock: &C,
+    progress: &P,
 ) -> Vec<String> {
     let mut problems = Vec::new();
     let prune = !m.retention.is_empty() && due(marks.last_prune, m.prune_every_days, clock.now());
@@ -126,12 +132,14 @@ fn upkeep<B: Snapshots, C: Clock>(
         let _ = snapshots.unlock_stale();
     }
     if prune {
+        progress.event(Event::Step("applying retention and pruning"));
         match snapshots.forget_and_prune() {
             Ok(()) => marks.last_prune = Some(clock.now()),
             Err(e) => problems.push(format!("retention/prune failed: {e}")),
         }
     }
     if check {
+        progress.event(Event::Step("checking repository and test restore"));
         match verify(snapshots, marks.canary.as_deref()) {
             Ok(()) => marks.last_check = Some(clock.now()),
             Err(e) => problems.push(e),
@@ -323,14 +331,14 @@ mod tests {
             ResticExit::Partial,
             ResticExit::NoRepository,
         ]);
-        let ok = run(&cfg(), &fake, &state, &clock, false).unwrap();
+        let ok = run(&cfg(), &fake, &state, &clock, &(), false).unwrap();
         assert_eq!(
             (ok.outcome, ok.bytes_uploaded, ok.message),
             (Outcome::Success, 10, None)
         );
-        let partial = run(&cfg(), &fake, &state, &clock, false).unwrap();
+        let partial = run(&cfg(), &fake, &state, &clock, &(), false).unwrap();
         assert_eq!(partial.outcome, Outcome::Partial);
-        let missing = run(&cfg(), &fake, &state, &clock, false).unwrap();
+        let missing = run(&cfg(), &fake, &state, &clock, &(), false).unwrap();
         assert_eq!(
             missing.message.as_deref(),
             Some("repository missing; run `cloudy init`")
@@ -342,7 +350,7 @@ mod tests {
     fn dry_run_records_nothing_and_skips_upkeep() {
         let state = Mem::default();
         let fake = fake(&[ResticExit::Success]);
-        let r = run(&cfg(), &fake, &state, &|| 5, true).unwrap();
+        let r = run(&cfg(), &fake, &state, &|| 5, &(), true).unwrap();
         assert_eq!(r.bytes_uploaded, 0);
         assert!(state.peek().unwrap().runs.is_empty());
         assert!(fake.calls.borrow().is_empty());
@@ -353,11 +361,15 @@ mod tests {
         let state = Mem::default();
         let fake = fake(&[ResticExit::QuotaExhausted, ResticExit::Success]);
         assert_eq!(
-            run(&cfg(), &fake, &state, &|| 100, false).unwrap().outcome,
+            run(&cfg(), &fake, &state, &|| 100, &(), false)
+                .unwrap()
+                .outcome,
             Outcome::QuotaExhausted
         );
         assert_eq!(
-            run(&cfg(), &fake, &state, &|| 200, false).unwrap().outcome,
+            run(&cfg(), &fake, &state, &|| 200, &(), false)
+                .unwrap()
+                .outcome,
             Outcome::Skipped
         );
         assert_eq!(
@@ -377,13 +389,17 @@ mod tests {
         ] {
             *fake.probe.borrow_mut() = Some(p);
             assert_eq!(
-                run(&cfg(), &fake, &state, &|| 9, false).unwrap().outcome,
+                run(&cfg(), &fake, &state, &|| 9, &(), false)
+                    .unwrap()
+                    .outcome,
                 Outcome::Skipped
             );
         }
         *fake.probe.borrow_mut() = Some(Probe::WrongPassword);
         assert_eq!(
-            run(&cfg(), &fake, &state, &|| 9, false).unwrap().outcome,
+            run(&cfg(), &fake, &state, &|| 9, &(), false)
+                .unwrap()
+                .outcome,
             Outcome::Failed
         );
     }
@@ -397,7 +413,7 @@ mod tests {
             ResticExit::Success,
         ]);
         let t0 = 10 * DAY_SECS;
-        let r = run(&cfg(), &fake, &state, &|| t0, false).unwrap();
+        let r = run(&cfg(), &fake, &state, &|| t0, &(), false).unwrap();
         assert_eq!(r.outcome, Outcome::Success, "{r:?}");
         assert_eq!(*fake.calls.borrow(), ["unlock", "prune", "check"]);
         let marks = state.peek().unwrap().backup;
@@ -408,12 +424,36 @@ mod tests {
 
         // A day later nothing is due.
         fake.calls.borrow_mut().clear();
-        run(&cfg(), &fake, &state, &|| t0 + DAY_SECS, false).unwrap();
+        run(&cfg(), &fake, &state, &|| t0 + DAY_SECS, &(), false).unwrap();
         assert!(fake.calls.borrow().is_empty());
 
         // A week later: prune only.
-        run(&cfg(), &fake, &state, &|| t0 + 8 * DAY_SECS, false).unwrap();
+        run(&cfg(), &fake, &state, &|| t0 + 8 * DAY_SECS, &(), false).unwrap();
         assert_eq!(*fake.calls.borrow(), ["unlock", "prune"]);
+    }
+
+    #[test]
+    fn reports_each_step() {
+        struct Steps(std::cell::RefCell<Vec<String>>);
+        impl Progress for Steps {
+            fn event(&self, e: Event<'_>) {
+                if let Event::Step(s) = e {
+                    self.0.borrow_mut().push(s.into());
+                }
+            }
+        }
+        let steps = Steps(std::cell::RefCell::default());
+        let fake = fake(&[ResticExit::Success]);
+        run(&cfg(), &fake, &Mem::default(), &|| DAY_SECS, &steps, false).unwrap();
+        assert_eq!(
+            *steps.0.borrow(),
+            [
+                "probing repository",
+                "backing up",
+                "applying retention and pruning",
+                "checking repository and test restore"
+            ]
+        );
     }
 
     #[test]
@@ -421,7 +461,7 @@ mod tests {
         let state = Mem::default();
         let fake = fake(&[ResticExit::Success, ResticExit::Success]);
         fake.check_fails.set(true);
-        let r = run(&cfg(), &fake, &state, &|| 50, false).unwrap();
+        let r = run(&cfg(), &fake, &state, &|| 50, &(), false).unwrap();
         assert_eq!(r.outcome, Outcome::Failed);
         assert!(r.message.unwrap().contains("integrity check failed"));
         let st = state.peek().unwrap();
@@ -443,7 +483,7 @@ mod tests {
         let fake = fake(&[ResticExit::Success]);
         let mut c = cfg();
         c.maintenance.retention = crate::types::Retention::default();
-        run(&c, &fake, &state, &|| 50, false).unwrap();
+        run(&c, &fake, &state, &|| 50, &(), false).unwrap();
         assert!(!fake.calls.borrow().contains(&"prune"));
     }
 
@@ -455,9 +495,9 @@ mod tests {
     fn alert_on_stale_skips_only() {
         let state = Mem::default();
         let fake = fake(&[ResticExit::Success]);
-        run(&cfg(), &fake, &state, &|| 0, false).unwrap();
+        run(&cfg(), &fake, &state, &|| 0, &(), false).unwrap();
         *fake.probe.borrow_mut() = Some(Probe::Unreachable("offline".into()));
-        run(&cfg(), &fake, &state, &|| DAY_SECS, false).unwrap();
+        run(&cfg(), &fake, &state, &|| DAY_SECS, &(), false).unwrap();
         let st = state.peek().unwrap();
         assert_eq!(alert(&r_last(&st), &st, Days(2), DAY_SECS), None);
         let later = 3 * DAY_SECS;

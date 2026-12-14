@@ -28,6 +28,7 @@ Without Nix: `cargo build --release`, put `restic`, `rclone`, `fzf` on PATH, wri
 ## Day to day
 | | |
 |---|---|
+| `cloudy backup run` / `archive run` | run now, with progress; `--json` for the run record |
 | `cloudy status` / `cloudy health` | recent runs / one line per job, exit 1 if attention needed |
 | `cloudy backup restore [--host H]` | pick files from a snapshot into `~/Downloads/Restored <date>` |
 | `cloudy archive plan` | what the next archive run would move, and why not the rest |

@@ -10,7 +10,10 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::types::{ArchivePath, Sha256};
+use crate::{
+    ports::Uploading,
+    types::{ArchivePath, Sha256},
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
@@ -39,12 +42,14 @@ impl Entry {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Manifest {
     entries: Vec<Entry>,
     by_sha: HashMap<Sha256, ArchivePath>,
     by_dest: HashMap<ArchivePath, Sha256>,
     malformed: usize,
+    /// An item a running job uploads; its entry here is provisional.
+    uploading: Option<ArchivePath>,
 }
 
 impl Manifest {
@@ -74,6 +79,29 @@ impl Manifest {
             .or_insert_with(|| e.dest.clone());
         self.by_dest.entry(e.dest.clone()).or_insert(e.sha256);
         self.entries.push(e);
+    }
+
+    /// Show `u` as an item on its way up (ADR-0021), unless its path is
+    /// already archived.
+    pub fn mark_uploading(&mut self, u: &Uploading) {
+        if self.by_dest.contains_key(&u.dest) {
+            return;
+        }
+        self.insert(Entry {
+            archived_at: u.since,
+            host: String::new(),
+            source: PathBuf::new(),
+            dest: u.dest.clone(),
+            sha256: Sha256::from_bytes([0; 32]),
+            size: u.size,
+            dedup: false,
+            folder: u.folder,
+        });
+        self.uploading = Some(u.dest.clone());
+    }
+
+    pub fn uploading(&self) -> Option<&ArchivePath> {
+        self.uploading.as_ref()
     }
 
     pub fn entries(&self) -> &[Entry] {

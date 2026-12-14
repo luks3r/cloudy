@@ -131,6 +131,9 @@ pub enum EntryKind {
         /// device, socket or unreadable entry).
         only_regular: bool,
     },
+    /// A symbolic link: never archived, not even listed (links left by
+    /// `archive.links` live here too).
+    Link,
     Other,
 }
 
@@ -249,6 +252,9 @@ pub trait LocalFiles {
     fn restore(&self, claim: Self::Claim, src: &Path) -> io::Result<()>;
     /// Move to the OS trash; on failure, restore and report.
     fn trash(&self, file: Recorded<Self::Claim>) -> io::Result<()>;
+    /// Put a symlink at `at` (now free) to `dest` where the archive is
+    /// browsable (`archive.links`, ADR-0021); never replaces anything.
+    fn leave_link(&self, at: &Path, dest: &ArchivePath) -> io::Result<()>;
     /// Create `dir/name` from a temp file that `fill` writes and checks;
     /// never replaces an existing file; leaves nothing behind on failure.
     fn receive(
@@ -282,6 +288,22 @@ pub trait StateStore {
         archive: &ArchiveId,
         entry: &Entry,
     ) -> io::Result<()>;
+    /// What the running job uploads now, for Finder badges (ADR-0021);
+    /// `None` clears it.
+    fn set_uploading(&self, held: &Self::Guard, item: Option<&Uploading>) -> io::Result<()>;
+    /// The item a running job uploads; `None` when no job holds the lock.
+    fn uploading(&self) -> io::Result<Option<Uploading>>;
+}
+
+/// An archive item on its way up: shown in Finder with an upload badge
+/// until its manifest entry exists.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Uploading {
+    pub dest: ArchivePath,
+    pub size: u64,
+    pub folder: bool,
+    /// Unix seconds.
+    pub since: u64,
 }
 
 // --- backup -------------------------------------------------------------------------------

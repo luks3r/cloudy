@@ -29,6 +29,7 @@ salt_command = "security find-generic-password -s cloudy -a archive-salt -w"  # 
 sources = ["/Users/me/Downloads"]
 min_age_days = 7            # default
 # partial_suffixes = [".part", ".crdownload", ".download", ".tmp", ".partial"]  # default
+# links = false             # macOS: leave a symlink to the item in Finder → Cloudy at its old path (ADR-0021)
 
 # Rules: checked in order, first match wins. Built-ins keep git repos (contains ".git") and
 # installers (*.dmg *.pkg *.exe *.msi *.deb *.rpm *.appimage *.iso *.apk *.ipa) local.

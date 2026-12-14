@@ -35,6 +35,6 @@ Without Nix: `cargo build --release`, put `restic`, `rclone`, `fzf` on PATH, wri
 | `cloudy archive plan` | what the next archive run would move, and why not the rest |
 | `cloudy archive find <text>` / `get <path>` | search the archive manifest / download a file or folder |
 | `cloudy restic <args>` | plain restic against this machine's repository |
-| Finder → Locations → Cloudy (macOS) | browse the archive; files download on open, Remove Download frees space |
+| Finder → Locations → Cloudy (macOS) | browse the archive; files download on open, Remove Download frees space; upload badge while archiving; `archive.links` leaves a link in Downloads |
 
 Losing everything else: `docs/recovery.md`.

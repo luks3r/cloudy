@@ -612,6 +612,7 @@ pub fn test_cfg(root: &Path, encrypt: bool) -> ArchiveConfig {
         min_age_days: Days(0),
         partial_suffixes: vec![],
         rules: vec![],
+        links: false,
     }
 }
 

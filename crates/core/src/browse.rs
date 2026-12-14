@@ -29,6 +29,9 @@ pub struct Node {
     /// Changes when the content does: the manifest hash, or size and mtime
     /// inside archived folders; empty for folders.
     pub version: String,
+    /// On its way up (ADR-0021): not readable yet.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub uploading: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -53,7 +56,8 @@ impl From<crate::ports::StoreError> for BrowseError {
 /// number of archived paths and the newest archive time cover it.
 pub fn anchor(m: &Manifest) -> String {
     let newest = m.entries().iter().map(|e| e.archived_at).max();
-    format!("{}-{}", primaries(m).count(), newest.unwrap_or(0))
+    let up = m.uploading().map_or(String::new(), |d| format!("-up:{d}"));
+    format!("{}-{}{up}", primaries(m).count(), newest.unwrap_or(0))
 }
 
 /// Where an id sits in the tree.
@@ -122,11 +126,13 @@ fn dir_node(m: &Manifest, id: &str) -> Node {
         size: 0,
         modified,
         version: String::new(),
+        uploading: false,
     }
 }
 
-fn entry_node(e: &Entry) -> Node {
+fn entry_node(m: &Manifest, e: &Entry) -> Node {
     let id = e.dest.as_str();
+    let uploading = m.uploading() == Some(&e.dest);
     Node {
         id: id.to_owned(),
         parent: parent_of(id).to_owned(),
@@ -134,11 +140,14 @@ fn entry_node(e: &Entry) -> Node {
         folder: e.folder,
         size: e.size,
         modified: e.archived_at,
-        version: if e.folder {
+        version: if uploading {
+            "uploading".into()
+        } else if e.folder {
             String::new()
         } else {
             e.sha256.to_string()
         },
+        uploading,
     }
 }
 
@@ -155,6 +164,7 @@ fn listed_node(parent: &str, l: &Listed) -> Node {
         } else {
             format!("{}-{}", l.size, l.modified)
         },
+        uploading: false,
     }
 }
 
@@ -165,7 +175,7 @@ fn path(id: &str) -> Result<ArchivePath, BrowseError> {
 pub fn item<S: ArchiveStore>(store: &S, m: &Manifest, id: &str) -> Result<Node, BrowseError> {
     match locate(m, id).ok_or_else(|| BrowseError::NotFound(id.to_owned()))? {
         Place::Dir => Ok(dir_node(m, id)),
-        Place::Entry(e) => Ok(entry_node(e)),
+        Place::Entry(e) => Ok(entry_node(m, e)),
         Place::Inside => {
             let parent = parent_of(id);
             store
@@ -186,6 +196,7 @@ pub fn children<S: ArchiveStore>(
 ) -> Result<Vec<Node>, BrowseError> {
     let mut nodes = match locate(m, id).ok_or_else(|| BrowseError::NotFound(id.to_owned()))? {
         Place::Entry(e) if !e.folder => return Err(BrowseError::NotAFolder(id.to_owned())),
+        Place::Entry(e) if m.uploading() == Some(&e.dest) => Vec::new(),
         Place::Entry(_) | Place::Inside => store
             .list(&path(id)?)?
             .iter()
@@ -198,7 +209,7 @@ pub fn children<S: ArchiveStore>(
                     continue;
                 };
                 match rest.split_once('/') {
-                    None => nodes.push(entry_node(e)),
+                    None => nodes.push(entry_node(m, e)),
                     Some((dir, _)) => {
                         let sub = if id.is_empty() {
                             dir.to_owned()
@@ -231,7 +242,7 @@ pub fn all(m: &Manifest) -> Vec<Node> {
             dirs.insert(id.get(..at + i).unwrap_or_default());
             at += i + 1;
         }
-        nodes.push(entry_node(e));
+        nodes.push(entry_node(m, e));
     }
     nodes.extend(dirs.into_iter().map(|d| dir_node(m, d)));
     nodes.sort_by(|a, b| a.id.cmp(&b.id));
@@ -250,6 +261,9 @@ pub fn fetch<S: ArchiveStore>(
     let node = item(store, m, id)?;
     if node.folder {
         return Err(BrowseError::NotAFile(id.to_owned()));
+    }
+    if node.uploading {
+        return Err(Error::Other(format!("{id} is still uploading")).into());
     }
     let got = store.read(&path(id)?, out)?;
     if let Some(Place::Entry(e)) = locate(m, id)
@@ -447,6 +461,33 @@ mod tests {
                 "Folders/2026-01/proj",
             ]
         );
+    }
+
+    #[test]
+    fn uploading_item_shows_but_is_not_readable() {
+        let (s, mut m) = fixture();
+        let before = anchor(&m);
+        m.mark_uploading(&crate::ports::Uploading {
+            dest: "Documents/2026-03/new.bin".parse().unwrap(),
+            size: 9,
+            folder: false,
+            since: 50,
+        });
+        let n = item(&s, &m, "Documents/2026-03/new.bin").unwrap();
+        assert!(n.uploading);
+        assert_eq!(n.version, "uploading");
+        assert!(ids(&children(&s, &m, "Documents").unwrap()).contains(&"Documents/2026-03"));
+        assert!(fetch(&s, &m, "Documents/2026-03/new.bin", &mut Vec::new()).is_err());
+        assert_ne!(anchor(&m), before);
+        // An already archived path is never shown as uploading.
+        let (_, mut m) = fixture();
+        m.mark_uploading(&crate::ports::Uploading {
+            dest: "Documents/2026-01/a.pdf".parse().unwrap(),
+            size: 3,
+            folder: false,
+            since: 50,
+        });
+        assert!(!item(&s, &m, "Documents/2026-01/a.pdf").unwrap().uploading);
     }
 
     #[test]

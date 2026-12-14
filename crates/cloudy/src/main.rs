@@ -6,6 +6,8 @@
 
 mod config_file;
 mod doctor;
+#[cfg(target_os = "macos")]
+mod finder;
 mod local;
 mod log;
 mod mount;
@@ -273,16 +275,23 @@ fn real_main() -> Result<ExitCode> {
             let _awake = KeepAwake::start();
             let ui = Ui::new();
             let store = RcloneStore::open(a)?.reporting(ui.clone());
+            // macOS: Finder learns of each upload as it starts (ADR-0021).
+            #[cfg(target_os = "macos")]
+            let progress = finder::Signaling(&ui);
+            #[cfg(not(target_os = "macos"))]
+            let progress = &ui;
             let ports = Ports {
                 store: &store,
                 files: &LocalFs,
                 state: &state,
                 clock: &clock,
-                progress: &ui,
+                progress: &progress,
             };
             let report = archive::run(a, &host, &ports);
             ui.finish();
             let report = report?;
+            #[cfg(target_os = "macos")]
+            finder::signal();
             for e in &report.errors {
                 eprintln!("error: {e}");
             }

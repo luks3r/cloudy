@@ -14,10 +14,11 @@ archive: lock ─▶ quota check ─▶ identify (.cloudy/archive-id) ─▶ pla
          category, fingerprint, sha256, dedup vs manifest; orphaned claims reported)
          ─▶ rclone copyto --immutable ─▶ :crypt over gdrive:<path>, under <prefix>/ (ADR-0013)
          ─▶ cryptcheck = Verified ─▶ claim (rename + identity) ─▶ journal append+fsync
-         = Recorded ─▶ OS trash
+         = Recorded ─▶ OS trash ─▶ macOS: `Cloudy signal` (Finder shows new items)
          ─▶ mirror journal to .cloudy/manifests/<writer-id>.jsonl (one document per machine)
 files:   Finder ─▶ Cloudy.app extension (sandboxed) ─XPC dev.cloudy.serve─▶ launchd starts
-         cloudy serve on demand (exits idle) ─▶ manifest tree (cached 60 s; working set = all
+         cloudy serve on demand (exits idle) ─▶ manifest tree (journal read per request,
+         mirrors cached 60 s; working set = all
          manifest items, the only container a replicated extension re-syncs) | rclone lsf
          inside archived folders | rclone cat into the extension's fd, hash-checked (ADR-0020)
 mount:   cloudy mount ─▶ exec rclone nfsmount (macOS) | mount (Linux) of the whole :crypt
@@ -52,6 +53,7 @@ state: ~/.local/state/cloudy/{state.json, lock, writer-id, canary, archive-<id>.
 |---|---|
 | `rclone` | `ArchiveRemote` (crypt keys in env), `ArchiveStore` (prefix, archive id/key check, upload with live stats, compare/download, list/read, mirrors); provider flags |
 | `serve`, `xpc` | macOS `cloudy serve`: requests from the Finder extension; Mach service listener (the only `unsafe` code) |
+| `finder` | macOS: after `archive run`, `Cloudy signal` so Finder shows new items (best effort) |
 | `mount` | `cloudy mount`: stale-mount cleanup, exec rclone with VFS cache |
 | `restic` | `Snapshots` (command, JSON status + summary, JSON stderr to text, exit classification, canary, marker excludes) |
 | `local` | `LocalFiles` (scan, hash, claim/restore, OS trash, safe download target) |
@@ -83,4 +85,4 @@ state: ~/.local/state/cloudy/{state.json, lock, writer-id, canary, archive-<id>.
 - Stale-file handling for rule-skipped entries (organize-style move to a local folder, or trash; needs its own ADR) + desktop notification.
 - Proton Drive profile tuning.
 - Several targets and app services (Immich): direction in ADR-0016.
-- Finder, phase 2: `archive run` signals the domain so new items show at once; badges while archiving; placement vs `~/Downloads` (alias?) open. Phase 3: writes from Finder (needs an ADR). Phase 4: packaging, cert renewal check in `doctor`.
+- Finder, phase 2 rest: badges while archiving; placement vs `~/Downloads` (links?) open. Phase 3: writes from Finder (needs an ADR). Phase 4: packaging, cert renewal check in `doctor`.

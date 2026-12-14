@@ -18,20 +18,33 @@ use anyhow::Result;
 use cloudy_core::{
     archive,
     browse::{self, BrowseError},
+    error::IoContext,
     manifest::Manifest,
     ports::{ArchiveStore, StateStore},
+    types::ArchiveId,
 };
 use serde_json::json;
 
 pub const SERVICE: &std::ffi::CStr = c"dev.cloudy.serve";
-/// How long a loaded manifest answers before it is read again.
+/// How long the remote part of the manifest answers before it is read again.
 const FRESH: Duration = Duration::from_secs(60);
 const IDLE: Duration = Duration::from_secs(300);
 
 pub struct Server<S, St> {
     store: S,
     state: St,
-    cache: Mutex<Option<(Arc<Manifest>, Instant)>>,
+    cache: Mutex<Option<Cache>>,
+}
+
+/// The remote part (archive id, other machines' mirrors) is read again
+/// after `FRESH`; this machine's journal on every request, so items a run
+/// just archived show at once.
+struct Cache {
+    id: Option<ArchiveId>,
+    mirrors: Vec<String>,
+    at: Instant,
+    journal: String,
+    manifest: Arc<Manifest>,
 }
 
 impl<S: ArchiveStore, St: StateStore> Server<S, St> {
@@ -43,17 +56,38 @@ impl<S: ArchiveStore, St: StateStore> Server<S, St> {
         }
     }
 
-    /// The archive's manifests, read again once older than `FRESH`.
     fn manifest(&self) -> Result<Arc<Manifest>, BrowseError> {
-        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some((m, at)) = cache.as_ref()
-            && at.elapsed() < FRESH
-        {
-            return Ok(Arc::clone(m));
+        let mut guard = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        let stale = guard.as_ref().is_none_or(|c| c.at.elapsed() >= FRESH);
+        if stale {
+            let id = self.store.identify(false)?;
+            let mirrors = match id {
+                Some(_) => self.store.mirrors()?,
+                None => Vec::new(),
+            };
+            *guard = Some(Cache {
+                id,
+                mirrors,
+                at: Instant::now(),
+                journal: String::new(),
+                manifest: Arc::new(Manifest::default()),
+            });
         }
-        let m = Arc::new(archive::open(&self.store, &self.state, false)?.manifest);
-        *cache = Some((Arc::clone(&m), Instant::now()));
-        Ok(m)
+        let Some(c) = guard.as_mut() else {
+            return Err(failed("no manifest cache"));
+        };
+        let journal = match &c.id {
+            Some(id) => self
+                .state
+                .journal(id)
+                .ctx(|| "read local manifest".into())?,
+            None => String::new(),
+        };
+        if stale || journal != c.journal {
+            c.manifest = Arc::new(archive::merged(&journal, &c.mirrors));
+            c.journal = journal;
+        }
+        Ok(Arc::clone(&c.manifest))
     }
 
     /// Answer one request with its JSON result.
@@ -187,6 +221,22 @@ mod tests {
         f.rewind().unwrap();
         f.read_to_string(&mut body).unwrap();
         assert_eq!(body, "hello");
+
+        // A run on this machine appends to the journal: shown at once,
+        // without waiting for the remote part to go stale.
+        let id = server.store.identify(false).unwrap().unwrap();
+        let line = entry
+            .replace("Folders/2026-01/proj", "Documents/2026-02/new.txt")
+            .replace(r#""archived_at":5"#, r#""archived_at":9"#)
+            .replace(r#","folder":true"#, "");
+        std::fs::create_dir_all(d.path().join("state")).unwrap();
+        std::fs::write(
+            d.path().join(format!("state/archive-{id}.jsonl")),
+            format!("{line}\n"),
+        )
+        .unwrap();
+        let anchor = server.handle("anchor", "", None).unwrap();
+        assert_eq!(anchor, r#"{"anchor":"2-9"}"#);
 
         let e = server.handle("item", "Nope", None).unwrap_err();
         assert_eq!(kind(&e), "not_found");

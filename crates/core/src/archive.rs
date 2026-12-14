@@ -221,14 +221,16 @@ pub fn open<S: ArchiveStore, St: StateStore>(
         });
     };
     let local = state.journal(&id).ctx(|| "read local manifest".into())?;
-    let mirrors = store.mirrors()?;
-    let manifest = Manifest::from_documents(
-        std::iter::once(local.as_str()).chain(mirrors.iter().map(String::as_str)),
-    );
+    let manifest = merged(&local, &store.mirrors()?);
     Ok(Opened {
         id: Some(id),
         manifest,
     })
+}
+
+/// This machine's journal plus every machine's mirror, as one manifest.
+pub fn merged(local: &str, mirrors: &[String]) -> Manifest {
+    Manifest::from_documents(std::iter::once(local).chain(mirrors.iter().map(String::as_str)))
 }
 
 /// The ports `run` drives.

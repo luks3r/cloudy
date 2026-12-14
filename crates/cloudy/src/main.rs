@@ -6,6 +6,8 @@
 
 mod config_file;
 mod doctor;
+#[cfg(target_os = "macos")]
+mod finder;
 mod local;
 mod log;
 mod mount;
@@ -283,6 +285,8 @@ fn real_main() -> Result<ExitCode> {
             let report = archive::run(a, &host, &ports);
             ui.finish();
             let report = report?;
+            #[cfg(target_os = "macos")]
+            finder::signal();
             for e in &report.errors {
                 eprintln!("error: {e}");
             }

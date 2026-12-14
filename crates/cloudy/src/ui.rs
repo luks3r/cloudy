@@ -146,6 +146,7 @@ impl Ui {
 impl Progress for Ui {
     fn event(&self, e: Event<'_>) {
         self.start(match e {
+            Event::Verified => return,
             Event::Step(s) => s.to_string(),
             Event::Item {
                 verb,

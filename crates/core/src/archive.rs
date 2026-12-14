@@ -44,6 +44,12 @@ pub struct Item {
     /// Identity at scan time; `None` unless the item is acted on.
     #[serde(skip)]
     fingerprint: Option<Fingerprint>,
+    /// The item's own times (a folder's own mtime, not its newest entry's),
+    /// kept in the manifest (ADR-0022).
+    #[serde(skip)]
+    modified: u64,
+    #[serde(skip)]
+    born: Option<u64>,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -66,11 +72,14 @@ pub enum Action {
 }
 
 /// Plan every source directory. Reads and hashes, changes nothing.
+/// A non-empty `only` limits the plan to those top-level items; each must
+/// be one.
 pub fn plan<L: LocalFiles>(
     cfg: &ArchiveConfig,
     files: &L,
     known: &Manifest,
     now: u64,
+    only: &[PathBuf],
 ) -> Result<Vec<Item>, Error> {
     let mut planner = Planner {
         cfg,
@@ -81,12 +90,25 @@ pub fn plan<L: LocalFiles>(
         planned_dest: HashSet::new(),
     };
     let mut items = Vec::new();
+    let mut found = HashSet::new();
     for dir in cfg.sources.iter() {
         let mut entries = files.scan(dir).ctx(|| format!("read {}", dir.display()))?;
         entries.sort_by(|a, b| a.path.cmp(&b.path));
         for e in entries {
+            if !only.is_empty() {
+                if !only.contains(&e.path) {
+                    continue;
+                }
+                found.insert(e.path.clone());
+            }
             items.extend(planner.entry(e)?);
         }
+    }
+    if let Some(p) = only.iter().find(|p| !found.contains(*p)) {
+        return Err(Error::Other(format!(
+            "{}: not a top-level item of an archive source",
+            p.display()
+        )));
     }
     Ok(items)
 }
@@ -110,6 +132,8 @@ impl<L: LocalFiles> Planner<'_, L> {
                 folder,
                 action,
                 fingerprint: None,
+                modified: e.modified,
+                born: e.born,
             })
         };
         let skip = |reason: &str| {
@@ -172,20 +196,12 @@ impl<L: LocalFiles> Planner<'_, L> {
         let action = match existing {
             Some(dest) => Action::Dedup { dest, sha256 },
             None => {
-                let month = category::year_month(e.born.unwrap_or(e.modified));
                 let cat = if folder {
                     category::FOLDERS
                 } else {
                     category::category(name)
                 };
-                let base = [cat, month.as_str()];
-                let mut dest = ArchivePath::from_segments(base.into_iter().chain([name]))?;
-                // Same path, different content: keep the name, add a hash dir.
-                if self.planned_dest.contains(&dest) || self.known.sha_at(&dest).is_some() {
-                    let short = sha256.short();
-                    dest =
-                        ArchivePath::from_segments(base.into_iter().chain([short.as_str(), name]))?;
-                }
+                let dest = self.free_dest(cat, name, folder)?;
                 self.planned_sha.insert(sha256, dest.clone());
                 self.planned_dest.insert(dest.clone());
                 Action::Archive { dest, sha256 }
@@ -196,8 +212,31 @@ impl<L: LocalFiles> Planner<'_, L> {
             size: e.size,
             folder,
             action,
+            modified: u64::try_from(e.fingerprint.mtime.0).unwrap_or(e.modified),
             fingerprint: Some(e.fingerprint),
+            born: e.born,
         }))
+    }
+
+    /// `<cat>/<name>`, or Finder-style `<stem> 2.<ext>`, `<stem> 3.<ext>`…
+    /// when that path holds other content (ADR-0022).
+    fn free_dest(&self, cat: &str, name: &str, folder: bool) -> Result<ArchivePath, Error> {
+        let (stem, ext) = match name.rsplit_once('.') {
+            Some((s, e)) if !folder && !s.is_empty() => (s, Some(e)),
+            _ => (name, None),
+        };
+        for n in 1u32.. {
+            let candidate = match (n, ext) {
+                (1, _) => name.to_owned(),
+                (_, Some(ext)) => format!("{stem} {n}.{ext}"),
+                (_, None) => format!("{stem} {n}"),
+            };
+            let dest = ArchivePath::from_segments([cat, candidate.as_str()])?;
+            if !self.planned_dest.contains(&dest) && !self.known.occupies(&dest) {
+                return Ok(dest);
+            }
+        }
+        Err(Error::Other(format!("no free name for {name}")))
     }
 }
 
@@ -275,6 +314,7 @@ pub fn run<S, L, St, C, P>(
     cfg: &ArchiveConfig,
     host: &Host,
     p: &Ports<'_, S, L, St, C, P>,
+    only: &[PathBuf],
 ) -> Result<Report, Error>
 where
     S: ArchiveStore,
@@ -307,7 +347,7 @@ where
     let writer = p.state.writer_id().ctx(|| "read writer id".into())?;
     p.progress
         .event(Event::Step("planning (hashing new files)"));
-    let items = plan(cfg, p.files, &known, started)?;
+    let items = plan(cfg, p.files, &known, started, only)?;
     let count = |want: fn(&Action) -> bool| items.iter().filter(|i| want(&i.action)).count();
     let n_upload = count(|a| matches!(a, Action::Archive { .. }));
     let n_dedup = count(|a| matches!(a, Action::Dedup { .. }));
@@ -348,6 +388,9 @@ where
                 size: item.size,
                 folder: item.folder,
                 since: p.clock.now(),
+                modified: item.modified,
+                created: item.born,
+                verified: None,
             }),
         );
         p.progress.event(Event::Item {
@@ -376,6 +419,21 @@ where
                 // Uploaded bytes count toward the quota even if the commit refuses.
                 t.uploaded += item.size;
                 have.insert(dest.clone());
+                // Finder shows the archived item before the local one goes, so
+                // a link left in its place opens at once (ADR-0023).
+                let _ = p.state.set_uploading(
+                    &guard,
+                    Some(&Uploading {
+                        dest: dest.clone(),
+                        size: item.size,
+                        folder: item.folder,
+                        since: p.clock.now(),
+                        modified: item.modified,
+                        created: item.born,
+                        verified: Some(*sha256),
+                    }),
+                );
+                p.progress.event(Event::Verified);
                 if commit.commit(proof, dest, item, false, &mut known, &mut t)? {
                     t.archived += 1;
                 }
@@ -545,6 +603,8 @@ impl<L: LocalFiles, St: StateStore, C: Clock> Committer<'_, L, St, C> {
             size,
             dedup,
             folder: item.folder,
+            modified: Some(item.modified),
+            created: item.born,
         };
         if let Err(source) = self.state.append_journal(self.guard, self.id, &entry) {
             self.files
@@ -559,8 +619,9 @@ impl<L: LocalFiles, St: StateStore, C: Clock> Committer<'_, L, St, C> {
         match self.files.trash(Recorded::new(claim, src.clone())) {
             Ok(()) => {
                 t.freed += size;
+                let mtime = item.fingerprint.map_or((0, 0), |f| f.mtime);
                 if self.links
-                    && let Err(e) = self.files.leave_link(&src, dest)
+                    && let Err(e) = self.files.leave_link(&src, dest, mtime)
                 {
                     t.error(&src, format!("link: {e}"));
                 }
@@ -650,7 +711,7 @@ mod tests {
                 dev: 1,
                 ino: 1,
                 size: size as u64,
-                mtime: (0, 0),
+                mtime: (7, 0),
                 ctime: (0, 0),
                 tree: None,
             }
@@ -665,8 +726,8 @@ mod tests {
                 name: path.file_name().and_then(|n| n.to_str()).map(String::from),
                 kind,
                 size: size as u64,
-                born: Some(0),
-                modified: 0,
+                born: Some(5),
+                modified: 7,
                 fingerprint: Self::fp(size),
             };
             let mut v: Vec<_> = self
@@ -716,7 +777,7 @@ mod tests {
             self.trashed.borrow_mut().push(path);
             Ok(())
         }
-        fn leave_link(&self, at: &Path, dest: &ArchivePath) -> io::Result<()> {
+        fn leave_link(&self, at: &Path, dest: &ArchivePath, _: (i64, i64)) -> io::Result<()> {
             self.links
                 .borrow_mut()
                 .push((at.to_path_buf(), dest.clone()));
@@ -840,6 +901,7 @@ mod tests {
                 clock: &clock,
                 progress: &(),
             },
+            &[],
         )
     }
 
@@ -875,12 +937,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(r.run.outcome, Outcome::Success, "{:?}", r.errors);
-        // Cleared, then set for the one upload (the dedup needs none), then cleared.
+        // Cleared, then set for the one upload (the dedup needs none): first
+        // uploading, then verified before the swap; then cleared.
         let marks = state.uploading_log.borrow();
-        let set: Vec<_> = marks.iter().flatten().map(|u| u.dest.as_str()).collect();
-        assert_eq!(set.len(), 1);
-        assert!(set[0].ends_with("/a.pdf"), "{set:?}");
+        let set: Vec<_> = marks.iter().flatten().collect();
+        assert_eq!(set.len(), 2);
+        assert!(set[0].dest.as_str().ends_with("/a.pdf"), "{set:?}");
+        assert_eq!(
+            (set[0].verified, set[1].verified),
+            (None, Some(sha_of(b"same")))
+        );
+        assert_eq!(set[0].dest, set[1].dest);
         assert_eq!(marks.last(), Some(&None));
+        let set = [set[0].dest.as_str()];
         // A link for the original and for the duplicate, both to the one copy.
         let links = files.links.borrow();
         assert_eq!(links.len(), 2);
@@ -942,7 +1011,7 @@ mod tests {
     #[test]
     fn plan_skips_by_rule_size_and_age() {
         let files = Files::with(&[("app.dmg", "x"), ("empty.txt", ""), ("a.pdf", "x")]);
-        let items = plan(&cfg(), &files, &Manifest::default(), 3 * DAY_SECS).unwrap();
+        let items = plan(&cfg(), &files, &Manifest::default(), 3 * DAY_SECS + 7, &[]).unwrap();
         let reason = |n: &str| match &items.iter().find(|i| i.src.ends_with(n)).unwrap().action {
             Action::Skip { reason } => reason.clone(),
             a @ (Action::Archive { .. } | Action::Dedup { .. } | Action::Orphan) => {
@@ -958,7 +1027,7 @@ mod tests {
     fn plan_skips_folders_without_files() {
         let mut files = Files::with(&[]);
         files.dirs.push(PathBuf::from("/src/empty-dir"));
-        let items = plan(&cfg(), &files, &Manifest::default(), NOW).unwrap();
+        let items = plan(&cfg(), &files, &Manifest::default(), NOW, &[]).unwrap();
         assert!(items[0].folder);
         assert_eq!(
             items[0].action,
@@ -968,32 +1037,82 @@ mod tests {
         );
     }
 
-    #[test]
-    fn plan_disambiguates_taken_dest() {
-        let files = Files::with(&[("a.pdf", "new")]);
-        let first = plan(&cfg(), &files, &Manifest::default(), NOW).unwrap();
-        let Action::Archive { dest, .. } = &first[0].action else {
-            panic!("{first:?}")
-        };
-        let taken = Entry {
+    fn dests(items: &[Item]) -> Vec<&str> {
+        items
+            .iter()
+            .filter_map(|i| {
+                if let Action::Archive { dest, .. } = &i.action {
+                    Some(dest.as_str())
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    fn taken(dest: &str, body: &[u8], folder: bool) -> String {
+        Entry {
             archived_at: 0,
             host: "h".into(),
             source: "/x".into(),
-            dest: dest.clone(),
-            sha256: sha_of(b"other"),
+            dest: dest.parse().unwrap(),
+            sha256: sha_of(body),
             size: 1,
             dedup: false,
-            folder: false,
-        };
-        let known = Manifest::from_documents([taken.to_line().as_str()]);
-        let again = plan(&cfg(), &files, &known, NOW).unwrap();
-        let Action::Archive { dest: d2, sha256 } = &again[0].action else {
-            panic!("{again:?}")
-        };
-        assert_eq!(
-            d2.as_str(),
-            dest.as_str()
-                .replace("/a.pdf", &format!("/{}/a.pdf", sha256.short()))
+            folder,
+            modified: None,
+            created: None,
+        }
+        .to_line()
+    }
+
+    #[test]
+    fn plan_files_flat_by_category_and_numbers_taken_names() {
+        let files = Files::with(&[("a.pdf", "new"), ("notes", "n")]);
+        let first = plan(&cfg(), &files, &Manifest::default(), NOW, &[]).unwrap();
+        assert_eq!(dests(&first), ["Documents/a.pdf", "Other/notes"]);
+
+        let known = Manifest::from_documents(
+            [
+                taken("Documents/a.pdf", b"other", false),
+                taken("Documents/a 2.pdf", b"third", false),
+                taken("Other/notes/inner.txt", b"x", false),
+            ]
+            .iter()
+            .map(String::as_str),
         );
+        let again = plan(&cfg(), &files, &known, NOW, &[]).unwrap();
+        assert_eq!(dests(&again), ["Documents/a 3.pdf", "Other/notes 2"]);
+    }
+
+    #[test]
+    fn plan_only_takes_the_named_items() {
+        let files = Files::with(&[("a.pdf", "a"), ("b.pdf", "b")]);
+        let only = [PathBuf::from("/src/b.pdf")];
+        let items = plan(&cfg(), &files, &Manifest::default(), NOW, &only).unwrap();
+        assert_eq!(dests(&items), ["Documents/b.pdf"]);
+
+        let err = plan(
+            &cfg(),
+            &files,
+            &Manifest::default(),
+            NOW,
+            &[PathBuf::from("/src/c")],
+        );
+        assert!(
+            err.unwrap_err()
+                .to_string()
+                .contains("not a top-level item")
+        );
+    }
+
+    #[test]
+    fn manifest_keeps_the_files_own_dates() {
+        let files = Files::with(&[("a.pdf", "a")]);
+        let (store, state) = (Store::new(&files), Mem::default());
+        go(&files, &store, &state).unwrap();
+        let m = Manifest::from_documents([state.journal.borrow().as_str()]);
+        let e = &m.entries()[0];
+        assert_eq!((e.modified(), e.created()), (7, 5));
     }
 }

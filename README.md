@@ -33,6 +33,7 @@ Without Nix: `cargo build --release`, put `restic`, `rclone`, `fzf` on PATH, wri
 | `cloudy status` / `cloudy health` | recent runs / one line per job, exit 1 if attention needed |
 | `cloudy backup restore [--host H]` | pick files from a snapshot into `~/Downloads/Restored <date>` |
 | `cloudy archive plan` | what the next archive run would move, and why not the rest |
+| `cloudy archive plan\|run <paths>…` | only these items of a source folder |
 | `cloudy archive find <text>` / `get <path>` | search the archive manifest / download a file or folder |
 | `cloudy restic <args>` | plain restic against this machine's repository |
 | Finder → Locations → Cloudy (macOS) | browse the archive; files download on open, Remove Download frees space; upload badge while archiving; `archive.links` leaves a link in Downloads |

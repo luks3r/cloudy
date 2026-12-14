@@ -188,11 +188,20 @@ mod tests {
             size: 3,
             folder: false,
             since: 1,
+            modified: 1,
+            created: None,
+            verified: None,
         };
         let held = s.lock().unwrap();
         s.set_uploading(&held, Some(&u)).unwrap();
         assert_eq!(s.uploading().unwrap(), Some(u));
         drop(held); // a killed run leaves the file behind
+        // A child forked by a parallel test shares the lock until its exec
+        // closes it (CLOEXEC): allow that instant.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while s.uploading().unwrap().is_some() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         assert_eq!(s.uploading().unwrap(), None);
         let held = s.lock().unwrap();
         s.set_uploading(&held, None).unwrap();
@@ -215,6 +224,8 @@ mod tests {
             size: 1,
             dedup: false,
             folder: false,
+            modified: None,
+            created: None,
         };
         let held = s.lock().unwrap();
         s.append_journal(&held, &id, &e).unwrap();

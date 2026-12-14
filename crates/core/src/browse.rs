@@ -23,9 +23,12 @@ pub struct Node {
     pub name: String,
     pub folder: bool,
     pub size: u64,
-    /// Unix seconds: archive time for manifest entries and the folders
-    /// above them (newest inside), remote mtime inside archived folders.
+    /// Unix seconds: the file's own mtime for manifest entries (archive
+    /// time for older ones; ADR-0022), newest inside for the folders above
+    /// them, remote mtime inside archived folders.
     pub modified: u64,
+    /// Birth time where known, else `modified`.
+    pub created: u64,
     /// Changes when the content does: the manifest hash, or size and mtime
     /// inside archived folders; empty for folders.
     pub version: String,
@@ -115,7 +118,7 @@ fn name_of(id: &str) -> &str {
 fn dir_node(m: &Manifest, id: &str) -> Node {
     let modified = primaries(m)
         .filter(|e| below(e.dest.as_str(), id).is_some())
-        .map(|e| e.archived_at)
+        .map(Entry::modified)
         .max()
         .unwrap_or(0);
     Node {
@@ -125,6 +128,7 @@ fn dir_node(m: &Manifest, id: &str) -> Node {
         folder: true,
         size: 0,
         modified,
+        created: modified,
         version: String::new(),
         uploading: false,
     }
@@ -139,7 +143,8 @@ fn entry_node(m: &Manifest, e: &Entry) -> Node {
         name: name_of(id).to_owned(),
         folder: e.folder,
         size: e.size,
-        modified: e.archived_at,
+        modified: e.modified(),
+        created: e.created(),
         version: if uploading {
             "uploading".into()
         } else if e.folder {
@@ -159,6 +164,7 @@ fn listed_node(parent: &str, l: &Listed) -> Node {
         folder: l.folder,
         size: l.size,
         modified: l.modified,
+        created: l.modified,
         version: if l.folder {
             String::new()
         } else {
@@ -302,6 +308,8 @@ mod tests {
             size: u64::try_from(body.len()).unwrap(),
             dedup: false,
             folder,
+            modified: None,
+            created: None,
         }
     }
 
@@ -472,6 +480,9 @@ mod tests {
             size: 9,
             folder: false,
             since: 50,
+            modified: 40,
+            created: None,
+            verified: None,
         });
         let n = item(&s, &m, "Documents/2026-03/new.bin").unwrap();
         assert!(n.uploading);
@@ -486,8 +497,39 @@ mod tests {
             size: 3,
             folder: false,
             since: 50,
+            modified: 40,
+            created: None,
+            verified: None,
         });
         assert!(!item(&s, &m, "Documents/2026-01/a.pdf").unwrap().uploading);
+    }
+
+    #[test]
+    fn verified_item_reads_before_its_entry_exists() {
+        let (mut s, mut m) = fixture();
+        s.0.insert("Documents/new.bin", b"nine");
+        let up = crate::ports::Uploading {
+            dest: "Documents/new.bin".parse().unwrap(),
+            size: 4,
+            folder: false,
+            since: 50,
+            modified: 40,
+            created: Some(30),
+            verified: None,
+        };
+        let mut uploading = m.clone();
+        uploading.mark_uploading(&up);
+        m.mark_uploading(&crate::ports::Uploading {
+            verified: Some(sha(b"nine")),
+            ..up
+        });
+        assert_ne!(anchor(&m), anchor(&uploading));
+        let n = item(&s, &m, "Documents/new.bin").unwrap();
+        assert!(!n.uploading);
+        assert_eq!((n.modified, n.created), (40, 30));
+        let mut out = Vec::new();
+        fetch(&s, &m, "Documents/new.bin", &mut out).unwrap();
+        assert_eq!(out, b"nine");
     }
 
     #[test]

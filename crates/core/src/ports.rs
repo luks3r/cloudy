@@ -41,6 +41,10 @@ pub enum Event<'a> {
         path: &'a Path,
         size: u64,
     },
+    /// The remote copy of the current item checked equal: it is published
+    /// as archived (`Uploading::verified`) and about to replace the local
+    /// one. Finder should show it now (ADR-0023).
+    Verified,
 }
 
 /// Receives `Event`s. Reporting never fails or slows a run; `()` ignores them.
@@ -253,8 +257,10 @@ pub trait LocalFiles {
     /// Move to the OS trash; on failure, restore and report.
     fn trash(&self, file: Recorded<Self::Claim>) -> io::Result<()>;
     /// Put a symlink at `at` (now free) to `dest` where the archive is
-    /// browsable (`archive.links`, ADR-0021); never replaces anything.
-    fn leave_link(&self, at: &Path, dest: &ArchivePath) -> io::Result<()>;
+    /// browsable (`archive.links`, ADR-0021), carrying the original's
+    /// `mtime` (seconds, nanoseconds) so it sorts where the item did;
+    /// never replaces anything.
+    fn leave_link(&self, at: &Path, dest: &ArchivePath, mtime: (i64, i64)) -> io::Result<()>;
     /// Create `dir/name` from a temp file that `fill` writes and checks;
     /// never replaces an existing file; leaves nothing behind on failure.
     fn receive(
@@ -304,6 +310,14 @@ pub struct Uploading {
     pub folder: bool,
     /// Unix seconds.
     pub since: u64,
+    /// The item's own times, shown while it is on its way.
+    pub modified: u64,
+    #[serde(default)]
+    pub created: Option<u64>,
+    /// Set once the remote copy checked equal: Finder shows it as archived
+    /// and readable before the local one is replaced (ADR-0023).
+    #[serde(default)]
+    pub verified: Option<Sha256>,
 }
 
 // --- backup -------------------------------------------------------------------------------

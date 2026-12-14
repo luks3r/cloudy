@@ -1,6 +1,6 @@
 # 0006 Archive: encrypted rclone files, manifest as truth, trash after verify
 
-Status: accepted (extended by 0013: salt, prefix, mount)
+Status: accepted (extended by 0013: salt, prefix, mount; layout superseded by 0022)
 
 Context: Main goal is freeing disk (Downloads clutter) by moving files to Google Drive. Provider must not read contents or names. Files must stay individually retrievable.
 

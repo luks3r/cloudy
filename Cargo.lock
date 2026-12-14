@@ -144,6 +144,7 @@ dependencies = [
  "cloudy-core",
  "gethostname",
  "indicatif",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

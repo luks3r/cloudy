@@ -185,6 +185,7 @@ struct RawConfig {
 #[serde(deny_unknown_fields)]
 struct RawBackup {
     remote: String,
+    #[serde(default = "RepoPath::backup_default")]
     repo_path: RepoPath,
     password_command: ShellCommand,
     paths: NonEmpty<AbsPath>,
@@ -443,8 +444,19 @@ mod tests {
 
     #[test]
     fn defaults() {
-        assert_eq!(default_archive_path().as_str(), "Archive");
+        assert_eq!(default_archive_path().as_str(), "cloudy/archive");
         assert_eq!(default_pack_size_mib().get(), 64);
+        let b = parse(
+            "[remotes.g]\nrclone_remote = \"g\"\nprofile = \"gdrive\"\n\
+             [backup]\nremote = \"g\"\npassword_command = \"true\"\npaths = [\"/home\"]\n",
+        )
+        .unwrap()
+        .backup
+        .unwrap();
+        assert_eq!(
+            b.repo_path.resolve(&"m".parse().unwrap()),
+            "cloudy/backup/m"
+        );
     }
 
     #[test]

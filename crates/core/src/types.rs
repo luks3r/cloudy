@@ -299,9 +299,10 @@ impl FromStr for RemoteDir {
 string_newtype!(RemoteDir);
 
 impl RemoteDir {
-    /// `Archive`, the default archive folder.
+    /// `cloudy/archive`: everything cloudy writes sits under one `cloudy/`
+    /// folder, so it stands out among other files in the remote.
     pub fn archive_default() -> Self {
-        Self(String::from("Archive"))
+        Self(String::from("cloudy/archive"))
     }
 }
 
@@ -331,6 +332,11 @@ impl FromStr for RepoPath {
 string_newtype!(RepoPath);
 
 impl RepoPath {
+    /// `cloudy/backup/{host}`, next to the archive's `cloudy/archive`.
+    pub fn backup_default() -> Self {
+        Self(String::from("cloudy/backup/{host}"))
+    }
+
     pub fn resolve(&self, host: &Host) -> String {
         self.0.replace("{host}", host.as_str())
     }

@@ -15,16 +15,16 @@ rclone config create gdrive drive scope=drive.file client_id=<drive_client_id> c
 ```
 
 ## 2. Backup (restic)
-Repository: `rclone:gdrive:<backup.repo_path, {host} = machine name>`.
+Repository: `rclone:gdrive:<backup.repo_path, {host} = machine name>` (default `cloudy/backup/<host>`).
 ```sh
-export RESTIC_REPOSITORY=rclone:gdrive:encrypted/restic/<host> RESTIC_PASSWORD_COMMAND='printf %s "<password>"'
+export RESTIC_REPOSITORY=rclone:gdrive:cloudy/backup/<host> RESTIC_PASSWORD_COMMAND='printf %s "<password>"'
 restic snapshots
 restic restore latest --target ~/restored --include /Users/me/Documents
 ```
 
 ## 3. Archive (rclone crypt)
 ```sh
-rclone config create archive crypt remote=gdrive:<archive.path> password=<archive_password> password2=<archive_salt> --obscure
+rclone config create archive crypt remote=gdrive:<archive.path, default cloudy/archive> password=<archive_password> password2=<archive_salt> --obscure
 rclone lsf archive:<archive.prefix>/          # Category/YYYY-MM/...
 rclone copy archive:<archive.prefix>/Documents/2026-01 ~/restored
 ```

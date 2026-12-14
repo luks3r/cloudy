@@ -362,7 +362,7 @@ mod tests {
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        assert_eq!(args[1], "rclone:gdrive:restic/laptop");
+        assert_eq!(args[1], "rclone:gdrive:cloudy/backup/laptop");
         assert!(
             args[3].starts_with("rclone.args=serve restic --stdio --drive-stop-on-upload-limit")
         );

@@ -16,7 +16,7 @@ TARGET="-target $(uname -m)-apple-macos14"
 
 xcrun swiftc $TARGET -O -parse-as-library -application-extension -module-name CloudyFiles \
   -Xlinker -e -Xlinker _NSExtensionMain Files/*.swift -o "$EXT/Contents/MacOS/CloudyFiles"
-xcrun swiftc $TARGET -O Host/main.swift -o "$APP/Contents/MacOS/Cloudy"
+xcrun swiftc $TARGET -O Host/*.swift -o "$APP/Contents/MacOS/Cloudy"
 
 plist() { # file, then key type value triples for plutil -insert
   f=$1; shift; plutil -create xml1 "$f"
@@ -35,6 +35,8 @@ plist "$APP/Contents/Info.plist" \
   CFBundleName -string Cloudy CFBundlePackageType -string APPL \
   CFBundleShortVersionString -string 0.1 CFBundleVersion -string "$VERSION" LSMinimumSystemVersion -string 14.0 \
   LSUIElement -bool true
+# Finder → Services → Bring Back from Cloudy, for links only (ADR-0024).
+plutil -insert NSServices -json '[{"NSMenuItem":{"default":"Bring Back from Cloudy"},"NSMessage":"bringBack","NSPortName":"Cloudy","NSRequiredContext":{},"NSSendFileTypes":["public.symlink"]}]' "$APP/Contents/Info.plist"
 
 codesign --force --options runtime --entitlements files.entitlements -s "$SIGN" "$EXT"
 codesign --force --options runtime -s "$SIGN" "$APP"

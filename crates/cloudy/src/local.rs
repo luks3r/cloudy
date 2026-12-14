@@ -154,6 +154,137 @@ fn hash(path: &Path) -> io::Result<Sha256> {
     Ok(Sha256::from_bytes(h.finalize().into()))
 }
 
+/// Extended attribute holding when an item was brought back from the
+/// archive: unix seconds, decimal (ADR-0024).
+#[cfg(target_os = "macos")]
+const RETURNED: &str = "dev.cloudy.returned";
+
+fn returned(path: &Path) -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut buf = [0u8; 20];
+        let n = rustix::fs::lgetxattr(path, RETURNED, &mut buf[..]).ok()?;
+        std::str::from_utf8(buf.get(..n)?).ok()?.parse().ok()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Download beside the link at `at`, then swap the two in one rename, so
+/// `at` is never missing; put back whatever turns out to have replaced the
+/// link meanwhile.
+#[cfg(target_os = "macos")]
+fn swap_in(
+    at: &Path,
+    dest: &ArchivePath,
+    modified: Option<u64>,
+    now: u64,
+    fill: &mut dyn FnMut(&Path) -> Result<(), Error>,
+) -> Result<(), Error> {
+    use rustix::fs::{
+        AtFlags, CWD, RenameFlags, Timespec, Timestamps, XattrFlags, lsetxattr, renameat_with,
+        utimensat,
+    };
+    let fail = |what: &str| {
+        let context = format!("{what} {}", at.display());
+        move |e: rustix::io::Errno| Error::Io {
+            context,
+            source: e.into(),
+        }
+    };
+    let (Some(dir), Some(name)) = (at.parent(), at.file_name()) else {
+        return Err(Error::Other(format!("bad path {}", at.display())));
+    };
+    let tmp_dir = tempfile::Builder::new()
+        .prefix(".cloudy-get-")
+        .tempdir_in(dir)
+        .map_err(|source| Error::Io {
+            context: "create temp dir".into(),
+            source,
+        })?;
+    let tmp = tmp_dir.path().join(name);
+    fill(&tmp)?;
+    // Older entries lack the time: rclone already set the remote one.
+    if let Some(m) = modified {
+        let t = Timespec {
+            tv_sec: i64::try_from(m).unwrap_or(i64::MAX),
+            tv_nsec: 0,
+        };
+        let times = Timestamps {
+            last_access: t,
+            last_modification: t,
+        };
+        utimensat(CWD, &tmp, &times, AtFlags::SYMLINK_NOFOLLOW).map_err(fail("set times of"))?;
+    }
+    lsetxattr(
+        &tmp,
+        RETURNED,
+        now.to_string().as_bytes(),
+        XattrFlags::empty(),
+    )
+    .map_err(fail("mark"))?;
+    let ours = inode(&tmp).map_err(|source| Error::Io {
+        context: format!("stat {}", tmp.display()),
+        source,
+    })?;
+    renameat_with(CWD, &tmp, CWD, at, RenameFlags::EXCHANGE).map_err(fail("swap in"))?;
+    // `tmp` now holds what was at `at`: the link to `dest`, unless it changed.
+    if archive_link(&tmp).ok().flatten().as_ref() == Some(dest) {
+        return fs::remove_file(&tmp).map_err(|source| Error::Io {
+            context: format!("remove old link of {}", at.display()),
+            source,
+        });
+    }
+    match renameat_with(CWD, &tmp, CWD, at, RenameFlags::EXCHANGE) {
+        // Delete only our own download: `at` may have changed again.
+        Ok(()) if inode(&tmp).is_ok_and(|i| i == ours) => Err(Error::Other(format!(
+            "{} changed meanwhile; left as it is",
+            at.display()
+        ))),
+        Ok(()) => {
+            let kept = tmp_dir.keep();
+            Err(Error::Other(format!(
+                "{} changed meanwhile, twice; what was displaced is in {}",
+                at.display(),
+                kept.display()
+            )))
+        }
+        Err(e) => {
+            let kept = tmp_dir.keep();
+            Err(Error::Other(format!(
+                "{} changed meanwhile and could not be put back ({e}); it is in {}",
+                at.display(),
+                kept.display()
+            )))
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn inode(path: &Path) -> io::Result<(u64, u64)> {
+    let m = fs::symlink_metadata(path)?;
+    Ok((m.dev(), m.ino()))
+}
+
+/// Where the link at `at` points in the archive; `None` unless it is a
+/// link `leave_link` made.
+#[cfg(target_os = "macos")]
+fn archive_link(at: &Path) -> io::Result<Option<ArchivePath>> {
+    if !fs::symlink_metadata(at)?.file_type().is_symlink() {
+        return Ok(None);
+    }
+    let target = fs::read_link(at)?;
+    let root = crate::finder::domain_root()?;
+    Ok(target
+        .strip_prefix(&root)
+        .ok()
+        .and_then(Path::to_str)
+        .and_then(|rel| rel.parse().ok()))
+}
+
 fn other(msg: String) -> io::Error {
     io::Error::other(msg)
 }
@@ -218,6 +349,7 @@ impl LocalFiles for LocalFs {
                     size: tree.bytes,
                     born: None,
                     modified: tree.newest_mtime.max(meta.modified().map_or(0, secs)),
+                    returned: returned(&path),
                     fingerprint: fp,
                     path,
                 }
@@ -234,6 +366,7 @@ impl LocalFiles for LocalFs {
                     size: meta.len(),
                     born: meta.created().ok().map(secs),
                     modified: meta.modified().map_or(0, secs),
+                    returned: returned(&path),
                     fingerprint: fp,
                     path,
                 }
@@ -334,6 +467,39 @@ impl LocalFiles for LocalFs {
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "archive.links needs the macOS Finder extension",
+            ))
+        }
+    }
+
+    fn link_dest(&self, at: &Path) -> io::Result<Option<ArchivePath>> {
+        #[cfg(target_os = "macos")]
+        {
+            archive_link(at)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = at;
+            Ok(None)
+        }
+    }
+
+    fn replace_link(
+        &self,
+        at: &Path,
+        dest: &ArchivePath,
+        modified: Option<u64>,
+        now: u64,
+        fill: &mut dyn FnMut(&Path) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        #[cfg(target_os = "macos")]
+        {
+            swap_in(at, dest, modified, now, fill)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (at, dest, modified, now, fill);
+            Err(Error::Other(
+                "bringing back needs the macOS Finder extension".into(),
             ))
         }
     }
@@ -617,6 +783,96 @@ mod tests {
         let meta = fs::symlink_metadata(&at).unwrap();
         assert_eq!((meta.mtime(), meta.mtime_nsec()), (1_700_000_000, 5));
         assert!(LocalFs.leave_link(&at, &dest, (0, 0)).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bring_back_swaps_the_link_for_the_item_and_marks_it() {
+        let d = tempfile::tempdir().unwrap();
+        let at = d.path().join("report.pdf");
+        let dest: ArchivePath = "Documents/report.pdf".parse().unwrap();
+        LocalFs.leave_link(&at, &dest, (0, 0)).unwrap();
+        assert_eq!(LocalFs.link_dest(&at).unwrap(), Some(dest.clone()));
+        LocalFs
+            .replace_link(&at, &dest, Some(1_700_000_000), 1_800_000_000, &mut |tmp| {
+                fs::write(tmp, "pdf").map_err(|e| Error::Other(e.to_string()))
+            })
+            .unwrap();
+        assert_eq!(fs::read_to_string(&at).unwrap(), "pdf");
+        assert_eq!(fs::symlink_metadata(&at).unwrap().mtime(), 1_700_000_000);
+        assert_eq!(returned(&at), Some(1_800_000_000));
+        assert_eq!(LocalFs.link_dest(&at).unwrap(), None);
+        // Nothing left beside it.
+        assert_eq!(fs::read_dir(d.path()).unwrap().count(), 1);
+        let scanned = LocalFs.scan(d.path()).unwrap();
+        assert_eq!(scanned[0].returned, Some(1_800_000_000));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bring_back_swaps_in_a_folder() {
+        let d = tempfile::tempdir().unwrap();
+        let at = d.path().join("proj");
+        let dest: ArchivePath = "Folders/proj".parse().unwrap();
+        LocalFs.leave_link(&at, &dest, (0, 0)).unwrap();
+        LocalFs
+            .replace_link(&at, &dest, Some(1_700_000_000), 1, &mut |tmp| {
+                fs::create_dir(tmp).unwrap();
+                fs::write(tmp.join("a"), "a").map_err(|e| Error::Other(e.to_string()))
+            })
+            .unwrap();
+        assert_eq!(fs::read_to_string(at.join("a")).unwrap(), "a");
+        assert_eq!(fs::symlink_metadata(&at).unwrap().mtime(), 1_700_000_000);
+        assert_eq!(returned(&at), Some(1));
+        assert_eq!(fs::read_dir(d.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bring_back_leaves_alone_what_replaced_the_link_meanwhile() {
+        let d = tempfile::tempdir().unwrap();
+        let at = d.path().join("report.pdf");
+        let dest: ArchivePath = "Documents/report.pdf".parse().unwrap();
+        LocalFs.leave_link(&at, &dest, (0, 0)).unwrap();
+        let e = LocalFs
+            .replace_link(&at, &dest, None, 0, &mut |tmp| {
+                fs::remove_file(&at).unwrap();
+                fs::write(&at, "mine").unwrap();
+                fs::write(tmp, "pdf").map_err(|e| Error::Other(e.to_string()))
+            })
+            .unwrap_err();
+        assert!(e.to_string().contains("changed meanwhile"), "{e}");
+        assert_eq!(fs::read_to_string(&at).unwrap(), "mine");
+        assert_eq!(fs::read_dir(d.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bring_back_leaves_alone_a_link_to_something_else() {
+        let d = tempfile::tempdir().unwrap();
+        let at = d.path().join("report.pdf");
+        let dest: ArchivePath = "Documents/report.pdf".parse().unwrap();
+        let other: ArchivePath = "Documents/other.pdf".parse().unwrap();
+        LocalFs.leave_link(&at, &dest, (0, 0)).unwrap();
+        let e = LocalFs
+            .replace_link(&at, &dest, None, 0, &mut |tmp| {
+                fs::remove_file(&at).unwrap();
+                LocalFs.leave_link(&at, &other, (0, 0)).unwrap();
+                fs::write(tmp, "pdf").map_err(|e| Error::Other(e.to_string()))
+            })
+            .unwrap_err();
+        assert!(e.to_string().contains("changed meanwhile"), "{e}");
+        assert_eq!(LocalFs.link_dest(&at).unwrap(), Some(other));
+        assert_eq!(fs::read_dir(d.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn link_dest_ignores_other_links_and_files() {
+        let d = tempfile::tempdir().unwrap();
+        fs::write(d.path().join("a"), "a").unwrap();
+        std::os::unix::fs::symlink("a", d.path().join("b")).unwrap();
+        assert_eq!(LocalFs.link_dest(&d.path().join("a")).unwrap(), None);
+        assert_eq!(LocalFs.link_dest(&d.path().join("b")).unwrap(), None);
     }
 
     #[test]

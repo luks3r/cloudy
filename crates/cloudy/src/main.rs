@@ -137,6 +137,14 @@ enum ArchiveCmd {
         /// Only these top-level items of a source [default: all]
         paths: Vec<PathBuf>,
     },
+    /// Put archived items back in place of the links `run` left
+    /// (`archive.links`). The archive keeps its copy; runs leave the items
+    /// for `min_age_days` again.
+    BringBack {
+        /// Links left by `run`
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+    },
     /// Search archived files by name or archive path.
     Find {
         query: String,
@@ -316,6 +324,24 @@ fn real_main() -> Result<ExitCode> {
             let items = archive::plan(cfg.archive()?, &LocalFs, &known, clock(), &only)?;
             print_plan(&items, json)?;
         }
+        Cmd::Archive(ArchiveCmd::BringBack { paths }) => {
+            let links = absolute(paths)?;
+            let store = RcloneStore::open(load()?.archive()?)?;
+            let known = archive::open(&store, &state, false)?.manifest;
+            let mut failed = false;
+            for at in &links {
+                match archive::bring_back(&store, &LocalFs, &known, at, clock()) {
+                    Ok(dest) => println!("{}  ← {dest}", at.display()),
+                    Err(e) => {
+                        failed = true;
+                        eprintln!("error: {}: {e}", at.display());
+                    }
+                }
+            }
+            if failed {
+                return Ok(ExitCode::FAILURE);
+            }
+        }
         Cmd::Archive(ArchiveCmd::Find { query, json }) => {
             let store = RcloneStore::open(load()?.archive()?)?;
             let known = archive::open(&store, &state, false)?.manifest;
@@ -345,10 +371,8 @@ fn real_main() -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// Print the run (summary on a terminal, else JSON); exit code from its
-/// outcome.
 /// Selected items as source entries are named: absolute, not resolved
-/// (a symlinked source keeps its path).
+/// (a symlinked source keeps its path, a link stays a link).
 fn absolute(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
     paths
         .into_iter()
@@ -356,6 +380,8 @@ fn absolute(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
         .collect()
 }
 
+/// Print the run (summary on a terminal, else JSON); exit code from its
+/// outcome.
 fn finish(run: &Run, json: bool) -> Result<ExitCode> {
     if json || !std::io::stdout().is_terminal() {
         println!("{}", serde_json::to_string(run)?);

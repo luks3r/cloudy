@@ -25,3 +25,4 @@
 | [0021](0021-finder-uploads-and-links.md) | Finder: upload badges while archiving; optional symlinks left in Downloads (`archive.links`) | accepted |
 | [0022](0022-flat-archive-layout.md) | Flat `<Category>/<name>` layout, file dates in the manifest, `archive run <paths>` | accepted |
 | [0023](0023-seamless-swap.md) | Finder shows a verified item as archived (and cloudy waits for it) before the link replaces the original; links keep the original's mtime | accepted |
+| [0024](0024-bring-back.md) | `archive bring-back` (Finder service in Cloudy.app) swaps a link for its checked item; runs leave it `min_age` again | accepted |

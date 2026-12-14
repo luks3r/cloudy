@@ -183,6 +183,8 @@ pub struct Scanned {
     /// Birth time, where the filesystem has one.
     pub born: Option<u64>,
     pub modified: u64,
+    /// When the item was brought back from the archive (ADR-0024).
+    pub returned: Option<u64>,
     pub fingerprint: Fingerprint,
 }
 
@@ -261,6 +263,22 @@ pub trait LocalFiles {
     /// `mtime` (seconds, nanoseconds) so it sorts where the item did;
     /// never replaces anything.
     fn leave_link(&self, at: &Path, dest: &ArchivePath, mtime: (i64, i64)) -> io::Result<()>;
+    /// Where the link at `at` points in the archive; `None` unless it is a
+    /// link `leave_link` made.
+    fn link_dest(&self, at: &Path) -> io::Result<Option<ArchivePath>>;
+    /// Put the item `fill` writes and checks into a temp path beside `at`
+    /// in place of the link there, atomically and only while `at` is still
+    /// a link to `dest`; with mtime `modified` if given (else as downloaded),
+    /// marked as brought back at `now` (ADR-0024). Leaves nothing behind
+    /// on failure, except what it cannot prove is its own.
+    fn replace_link(
+        &self,
+        at: &Path,
+        dest: &ArchivePath,
+        modified: Option<u64>,
+        now: u64,
+        fill: &mut dyn FnMut(&Path) -> Result<(), Error>,
+    ) -> Result<(), Error>;
     /// Create `dir/name` from a temp file that `fill` writes and checks;
     /// never replaces an existing file; leaves nothing behind on failure.
     fn receive(

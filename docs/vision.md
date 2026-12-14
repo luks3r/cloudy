@@ -17,6 +17,7 @@ Autonomous personal data management across devices and remotes: backup, archive,
 - Backup: restic, encrypted, deduplicated, retention, verification, restore tests.
 - Archive: encrypted by default; verified remote copy before local eviction.
 - Hydration: Linux FUSE (rclone mount); macOS File Provider (free Apple Development signing, ADR-0018).
+- Synced folders: a whole folder (e.g. Downloads) lives in the Finder domain, iCloud-like: files stay at their paths as placeholders, any app's read downloads them. Separate from archive, which moves settled items out and leaves links.
 - Classification: deterministic detectors (git, Steam, caches, deps) with evidence + confidence.
 - Organization: optional, `organize` (Python) integration.
 - Search: catalog-based, no hydration needed.

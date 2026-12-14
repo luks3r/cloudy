@@ -1,5 +1,6 @@
 //! Archive use cases (ADR-0006): move settled top-level files and folders
-//! (ADR-0015) from source dirs into the store as `<Category>/<YYYY-MM>/<name>`.
+//! (ADR-0015) from source dirs into the store as `<Category>/<name>` (ADR-0022),
+//! and bring them back in place of their links (ADR-0024).
 //!
 //! Invariant: a local file reaches the OS trash only after its remote copy
 //! compared equal, the planned version was claimed and its manifest entry
@@ -182,6 +183,14 @@ impl<L: LocalFiles> Planner<'_, L> {
         let age = self.now.saturating_sub(settled);
         if age < min_age.secs() {
             return Ok(skip(&format!("too new ({}d < {min_age})", age / DAY_SECS)));
+        }
+        if let Some(back) = e.returned.map(|r| self.now.saturating_sub(r))
+            && back < min_age.secs()
+        {
+            return Ok(skip(&format!(
+                "brought back {}d ago (< {min_age})",
+                back / DAY_SECS
+            )));
         }
 
         let sha256 = self
@@ -642,23 +651,58 @@ pub fn get<S: ArchiveStore, L: LocalFiles>(
     dest: &ArchivePath,
     to_dir: &Path,
 ) -> Result<PathBuf, Error> {
-    let entry = known.entry_at(dest).ok_or_else(|| {
+    let entry = in_manifest(known, dest)?;
+    files.receive(to_dir, dest.file_name(), &mut |tmp| {
+        fetch_checked(store, files, entry, tmp)
+    })
+}
+
+/// Put the archived item back in place of the link a run left at `at`
+/// (ADR-0021), checked against the manifest hash; the archive keeps its
+/// copy. Runs count the item's age from `now` again (ADR-0024).
+pub fn bring_back<S: ArchiveStore, L: LocalFiles>(
+    store: &S,
+    files: &L,
+    known: &Manifest,
+    at: &Path,
+    now: u64,
+) -> Result<ArchivePath, Error> {
+    let dest = files
+        .link_dest(at)
+        .ctx(|| format!("read {}", at.display()))?
+        .ok_or_else(|| Error::Other("not a link into the archive".into()))?;
+    let entry = in_manifest(known, &dest)?;
+    files.replace_link(at, &dest, entry.modified, now, &mut |tmp| {
+        fetch_checked(store, files, entry, tmp)
+    })?;
+    Ok(dest)
+}
+
+fn in_manifest<'a>(known: &'a Manifest, dest: &ArchivePath) -> Result<&'a Entry, Error> {
+    known.entry_at(dest).ok_or_else(|| {
         Error::Other(format!(
             "`{dest}` not in manifest; use `cloudy archive find`"
         ))
-    })?;
-    let (expected, folder) = (entry.sha256, entry.folder);
-    files.receive(to_dir, dest.file_name(), &mut |tmp| {
-        store.download(dest, tmp, folder)?;
-        let got = files.sha256(tmp).ctx(|| "hash download".into())?;
-        if got == expected {
-            Ok(())
-        } else {
-            Err(Error::Other(format!(
-                "downloaded {dest} does not match manifest hash"
-            )))
-        }
     })
+}
+
+/// Download `entry` to `tmp` and check it against the manifest hash.
+fn fetch_checked<S: ArchiveStore, L: LocalFiles>(
+    store: &S,
+    files: &L,
+    entry: &Entry,
+    tmp: &Path,
+) -> Result<(), Error> {
+    store.download(&entry.dest, tmp, entry.folder)?;
+    let got = files.sha256(tmp).ctx(|| "hash download".into())?;
+    if got == entry.sha256 {
+        Ok(())
+    } else {
+        Err(Error::Other(format!(
+            "downloaded {} does not match manifest hash",
+            entry.dest
+        )))
+    }
 }
 
 #[cfg(test)]
@@ -694,6 +738,8 @@ mod tests {
         dirs: Vec<PathBuf>,
         trashed: RefCell<Vec<PathBuf>>,
         links: RefCell<Vec<(PathBuf, ArchivePath)>>,
+        /// Brought back: when, and the mtime given.
+        returned: RefCell<BTreeMap<PathBuf, (u64, Option<u64>)>>,
     }
 
     impl Files {
@@ -728,6 +774,7 @@ mod tests {
                 size: size as u64,
                 born: Some(5),
                 modified: 7,
+                returned: self.returned.borrow().get(path).map(|r| r.0),
                 fingerprint: Self::fp(size),
             };
             let mut v: Vec<_> = self
@@ -781,6 +828,35 @@ mod tests {
             self.links
                 .borrow_mut()
                 .push((at.to_path_buf(), dest.clone()));
+            Ok(())
+        }
+        fn link_dest(&self, at: &Path) -> io::Result<Option<ArchivePath>> {
+            Ok(self
+                .links
+                .borrow()
+                .iter()
+                .find(|(p, _)| p == at)
+                .map(|(_, d)| d.clone()))
+        }
+        fn replace_link(
+            &self,
+            at: &Path,
+            _: &ArchivePath,
+            modified: Option<u64>,
+            now: u64,
+            fill: &mut dyn FnMut(&Path) -> Result<(), Error>,
+        ) -> Result<(), Error> {
+            let tmp = at.with_extension("tmp");
+            let filled = fill(&tmp);
+            let body = self.files.borrow_mut().remove(&tmp);
+            filled?;
+            self.links.borrow_mut().retain(|(p, _)| p != at);
+            self.files
+                .borrow_mut()
+                .insert(at.to_path_buf(), body.unwrap_or_default());
+            self.returned
+                .borrow_mut()
+                .insert(at.to_path_buf(), (now, modified));
             Ok(())
         }
         fn receive(
@@ -842,7 +918,13 @@ mod tests {
                 },
             )
         }
-        fn download(&self, _: &ArchivePath, _: &Path, _: bool) -> Result<(), StoreError> {
+        fn download(&self, dest: &ArchivePath, local: &Path, _: bool) -> Result<(), StoreError> {
+            let body = self.objects.borrow().get(dest).cloned();
+            let body = body.ok_or_else(|| StoreError::Failed(format!("no {dest}")))?;
+            self.files
+                .files
+                .borrow_mut()
+                .insert(local.to_path_buf(), body);
             Ok(())
         }
         fn list(&self, _: &ArchivePath) -> Result<Vec<crate::ports::Listed>, StoreError> {
@@ -954,6 +1036,70 @@ mod tests {
         let links = files.links.borrow();
         assert_eq!(links.len(), 2);
         assert!(links.iter().all(|(_, d)| d.as_str() == set[0]));
+    }
+
+    /// Archive `a.pdf` with a link left in its place; the manifest after.
+    fn archived_with_link(files: &Files, store: &Store, state: &Mem) -> Manifest {
+        let cfg = ArchiveConfig {
+            links: true,
+            ..cfg()
+        };
+        let r = go_with(&cfg, files, store, state).unwrap();
+        assert_eq!(r.run.outcome, Outcome::Success, "{:?}", r.errors);
+        Manifest::from_documents([state.journal.borrow().as_str()])
+    }
+
+    #[test]
+    fn bring_back_puts_the_item_back_and_runs_leave_it_for_min_age() {
+        let files = Files::with(&[("a.pdf", "v1")]);
+        let (store, state) = (Store::new(&files), Mem::default());
+        let known = archived_with_link(&files, &store, &state);
+        let at = Path::new("/src/a.pdf");
+        assert!(!files.files.borrow().contains_key(at));
+
+        let dest = bring_back(&store, &files, &known, at, NOW).unwrap();
+        assert_eq!(dest.as_str(), "Documents/a.pdf");
+        assert_eq!(files.files.borrow().get(at).unwrap(), b"v1");
+        assert!(files.links.borrow().is_empty());
+        // The file's own mtime from the manifest.
+        assert_eq!(files.returned.borrow().get(at), Some(&(NOW, Some(7))));
+
+        let plan_at = |now| {
+            plan(&cfg(), &files, &known, now, &[])
+                .unwrap()
+                .remove(0)
+                .action
+        };
+        assert!(matches!(
+            plan_at(NOW + DAY_SECS),
+            Action::Skip { reason } if reason == "brought back 1d ago (< 7d)"
+        ));
+        // Later it goes again, as a duplicate of the copy still archived.
+        assert!(matches!(plan_at(NOW + 7 * DAY_SECS), Action::Dedup { .. }));
+    }
+
+    #[test]
+    fn bring_back_keeps_the_link_when_the_download_differs() {
+        let files = Files::with(&[("a.pdf", "v1")]);
+        let (store, state) = (Store::new(&files), Mem::default());
+        let known = archived_with_link(&files, &store, &state);
+        let dest: ArchivePath = "Documents/a.pdf".parse().unwrap();
+        store.objects.borrow_mut().insert(dest, b"v2".to_vec());
+        let at = Path::new("/src/a.pdf");
+        let e = bring_back(&store, &files, &known, at, NOW).unwrap_err();
+        assert!(e.to_string().contains("does not match"), "{e}");
+        assert_eq!(files.links.borrow().len(), 1);
+        assert!(!files.files.borrow().contains_key(at));
+    }
+
+    #[test]
+    fn bring_back_refuses_anything_but_an_archive_link() {
+        let files = Files::with(&[("a.pdf", "v1")]);
+        let store = Store::new(&files);
+        let at = Path::new("/src/a.pdf");
+        let e = bring_back(&store, &files, &Manifest::default(), at, NOW).unwrap_err();
+        assert!(e.to_string().contains("not a link into the archive"), "{e}");
+        assert_eq!(files.files.borrow().get(at).unwrap(), b"v1");
     }
 
     #[test]

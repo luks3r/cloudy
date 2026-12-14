@@ -1,5 +1,7 @@
 // Cloudy host app: registers the Archive domain, then exits.
 // Usage: Cloudy add | remove | list | evict <archive path> | signal [--wait]
+// Without arguments (LaunchServices starts it): Finder services, see
+// Services.swift.
 import FileProvider
 import Foundation
 
@@ -13,6 +15,9 @@ func report(_ what: String) -> (Error?) -> Void {
         print("\(what) ok"); done.signal()
     }
 }
+
+// LaunchServices adds `-psn_…` on older systems.
+if args.first.map({ $0.hasPrefix("-psn") }) ?? true { Services.run() }
 
 switch args.first ?? "" {
 case "add": NSFileProviderManager.add(domain, completionHandler: report("add"))

@@ -26,6 +26,18 @@ ls -lO ~/Library/CloudStorage/CloudySpike-CloudySpike             # dataless pla
 | Finder | sidebar Locations entry, cloud badge on non-downloaded files |
 | Location | only `~/Library/CloudStorage/<App>-<Domain>`; cannot place items inside `~/Downloads` |
 
+## IPC across the sandbox (ADR-0019)
+`Server/main.swift` stands in for cloudy (outside the app, ad-hoc signed, launchd agent with `MachServices`); `Ext/Probes.swift` tries each transport at extension start (log lines `PROBE`).
+
+| Transport | Result |
+|---|---|
+| XPC Mach service + `temporary-exception.mach-lookup.global-name` | ✓ reply; ✓ file descriptor passed, server wrote into the extension's temp file; ✓ launchd starts the server on demand |
+| localhost TCP + `network.client` | ✓ |
+| Unix socket in `~/.local/state` + `temporary-exception.files.home-relative-path` | ✗ sandbox: `deny network-outbound` |
+| Unix socket in app-group container | ✗ `application-groups` without a profile: fileproviderd rejects the extension (-2014); ad-hoc server cannot create the group dir |
+
+No TCC dialog for any of them. Swift XPC gotcha: keep the listener in a global, or ARC cancels it and clients hang.
+
 ## Gotchas
 - Replacing the app bundle drops the pluginkit registration: rerun `pluginkit -a`.
 - First listing after `add` can time out (ETIMEDOUT/EDEADLK) while the domain initializes.

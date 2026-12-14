@@ -8,7 +8,7 @@
 | [0004](0004-single-crate.md) | Single crate until real boundaries appear | superseded by 0010 |
 | [0005](0005-json-state.md) | JSON state file until a catalog is needed | accepted |
 | [0006](0006-encrypted-archive.md) | Archive: encrypted rclone files, manifest as truth, trash after verify | accepted |
-| [0007](0007-cli-first-no-daemon.md) | CLI first, no daemon yet | accepted |
+| [0007](0007-cli-first-no-daemon.md) | CLI first, no daemon yet | superseded by 0019 |
 | [0008](0008-macos-tcc-runner.md) | macOS TCC runner app spawns cloudy | accepted |
 | [0009](0009-archive-rules.md) | Archive rules: user globs before built-ins (git, installers), first match wins | superseded by 0011 |
 | [0010](0010-hexagonal-workspace.md) | Hexagonal workspace: pure core + adapters; invariants in types | accepted |
@@ -20,3 +20,4 @@
 | [0016](0016-targets-and-services.md) | Several targets; rclone providers as data, per-target encryption, services (Immich) as a new port | accepted (direction) |
 | [0017](0017-progress-output.md) | Progress port; summary on a terminal, JSON otherwise | accepted |
 | [0018](0018-macos-file-provider.md) | macOS hydration: File Provider extension signed with a free Apple Development cert | accepted (spike) |
+| [0019](0019-file-provider-ipc.md) | File Provider ↔ cloudy over an on-demand XPC Mach service; contents as file descriptors | accepted (spike) |

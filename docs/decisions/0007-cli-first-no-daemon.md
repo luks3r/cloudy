@@ -1,6 +1,6 @@
 # 0007 CLI first, no daemon yet
 
-Status: accepted
+Status: superseded by 0019 (on-demand `cloudy serve` for the File Provider)
 
 Context: Option of a client/daemon split (like Emacs server or hyprctl ↔ Hyprland). Current jobs are periodic batch work.
 

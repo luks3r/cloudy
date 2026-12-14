@@ -60,33 +60,32 @@ impl<S: ArchiveStore, St: StateStore> Server<S, St> {
         let mut guard = self.cache.lock().unwrap_or_else(|p| p.into_inner());
         let stale = guard.as_ref().is_none_or(|c| c.at.elapsed() >= FRESH);
         if stale {
+            // Build in full before publishing: a failed read leaves the old
+            // (or no) cache, so the next request retries the mirrors too.
             let id = self.store.identify(false)?;
             let mirrors = match id {
                 Some(_) => self.store.mirrors()?,
                 None => Vec::new(),
             };
+            let journal = self.journal(id.as_ref())?;
+            let manifest = Arc::new(archive::merged(&journal, &mirrors));
             *guard = Some(Cache {
                 id,
                 mirrors,
                 at: Instant::now(),
-                journal: String::new(),
-                manifest: Arc::new(Manifest::default()),
+                journal,
+                manifest,
             });
+        } else if let Some(c) = guard.as_mut() {
+            let journal = self.journal(c.id.as_ref())?;
+            if journal != c.journal {
+                c.manifest = Arc::new(archive::merged(&journal, &c.mirrors));
+                c.journal = journal;
+            }
         }
-        let Some(c) = guard.as_mut() else {
+        let Some(c) = guard.as_ref() else {
             return Err(failed("no manifest cache"));
         };
-        let journal = match &c.id {
-            Some(id) => self
-                .state
-                .journal(id)
-                .ctx(|| "read local manifest".into())?,
-            None => String::new(),
-        };
-        if stale || journal != c.journal {
-            c.manifest = Arc::new(archive::merged(&journal, &c.mirrors));
-            c.journal = journal;
-        }
         // A running `archive run` shows its current upload (ADR-0021).
         match self.state.uploading() {
             Ok(Some(u)) => {
@@ -95,6 +94,16 @@ impl<S: ArchiveStore, St: StateStore> Server<S, St> {
                 Ok(Arc::new(m))
             }
             Ok(None) | Err(_) => Ok(Arc::clone(&c.manifest)),
+        }
+    }
+
+    fn journal(&self, id: Option<&ArchiveId>) -> Result<String, BrowseError> {
+        match id {
+            Some(id) => Ok(self
+                .state
+                .journal(id)
+                .ctx(|| "read local manifest".into())?),
+            None => Ok(String::new()),
         }
     }
 

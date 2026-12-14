@@ -76,3 +76,4 @@ state: ~/.local/state/cloudy/{state.json, lock, writer-id, canary, archive-<id>.
 - Stale-file handling for rule-skipped entries (organize-style move to a local folder, or trash; needs its own ADR) + desktop notification.
 - Proton Drive profile tuning.
 - Several targets and app services (Immich): direction in ADR-0016.
+- macOS File Provider extension (ADR-0018): decide how the sandboxed extension reaches cloudy/rclone; placement of archived items vs `~/Downloads`.

@@ -21,8 +21,9 @@ case "evict":
     let path = args.dropFirst().first ?? ""
     NSFileProviderManager(for: domain)!.evictItem(identifier: NSFileProviderItemIdentifier(path), completionHandler: report("evict \(path)"))
 case "signal":
-    // Re-read the tree now (e.g. after `cloudy archive run`).
-    NSFileProviderManager(for: domain)!.signalEnumerator(for: .rootContainer, completionHandler: report("signal"))
+    // Re-read the tree now (e.g. after `cloudy archive run`). Replicated
+    // extensions are only asked for changes through the working set.
+    NSFileProviderManager(for: domain)!.signalEnumerator(for: .workingSet, completionHandler: report("signal"))
 case "list":
     NSFileProviderManager.getDomainsWithCompletionHandler { domains, err in
         if let err { FileHandle.standardError.write(Data("list failed: \(err)\n".utf8)); exit(1) }

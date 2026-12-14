@@ -218,6 +218,26 @@ pub fn children<S: ArchiveStore>(
     Ok(nodes)
 }
 
+/// Every item the manifest knows: archived items and the folders above
+/// them, not what is inside archived folders (that needs the store, and an
+/// archived folder never changes). The Finder working set (ADR-0020).
+pub fn all(m: &Manifest) -> Vec<Node> {
+    let mut dirs = std::collections::BTreeSet::new();
+    let mut nodes = Vec::new();
+    for e in primaries(m) {
+        let id = e.dest.as_str();
+        let mut at = 0;
+        while let Some(i) = id.get(at..).and_then(|rest| rest.find('/')) {
+            dirs.insert(id.get(..at + i).unwrap_or_default());
+            at += i + 1;
+        }
+        nodes.push(entry_node(e));
+    }
+    nodes.extend(dirs.into_iter().map(|d| dir_node(m, d)));
+    nodes.sort_by(|a, b| a.id.cmp(&b.id));
+    nodes
+}
+
 /// Write file `id` into `out` and return its node. A top-level archived
 /// file must match its manifest hash; a file inside an archived folder has
 /// no hash of its own in the manifest (crypt authenticates its content).
@@ -409,6 +429,24 @@ mod tests {
         assert_eq!(out, b"n");
         s.0.insert("Documents/2026-02/b.txt", b"changed");
         assert!(fetch(&s, &m, "Documents/2026-02/b.txt", &mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn all_lists_manifest_items_and_their_folders() {
+        let (_, m) = fixture();
+        assert_eq!(
+            ids(&all(&m)),
+            [
+                "Documents",
+                "Documents/2026-01",
+                "Documents/2026-01/a.pdf",
+                "Documents/2026-02",
+                "Documents/2026-02/b.txt",
+                "Folders",
+                "Folders/2026-01",
+                "Folders/2026-01/proj",
+            ]
+        );
     }
 
     #[test]

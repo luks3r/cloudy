@@ -128,21 +128,37 @@ final class Extension: NSObject, NSFileProviderReplicatedExtension {
 
     func enumerator(for containerItemIdentifier: NSFileProviderItemIdentifier,
                     request: NSFileProviderRequest) throws -> NSFileProviderEnumerator {
-        Enumerator(archivePath(containerItemIdentifier))
+        switch containerItemIdentifier {
+        case .workingSet: return Enumerator(.workingSet)
+        case .trashContainer: return Enumerator(.trash)
+        default: return Enumerator(.folder(archivePath(containerItemIdentifier) ?? ""))
+        }
     }
 }
 
-/// A folder's items; `path == nil` is the working set or the trash, both
-/// empty here.
+/// What an enumerator lists. The working set is every item the manifest
+/// knows; with a replicated extension it is the only container the system
+/// asks for changes (signals to other containers are ignored).
+enum Listed {
+    case folder(String)
+    case workingSet
+    case trash
+}
+
 /// Changes are not itemized: a new anchor makes the system enumerate again.
 final class Enumerator: NSObject, NSFileProviderEnumerator {
-    let path: String?
-    init(_ path: String?) { self.path = path }
+    let listed: Listed
+    init(_ listed: Listed) { self.listed = listed }
     func invalidate() {}
 
     func enumerateItems(for observer: NSFileProviderEnumerationObserver, startingAt page: NSFileProviderPage) {
-        guard let path else { observer.finishEnumerating(upTo: nil); return }
-        Serve.call("list", path, as: Listing.self) { r in
+        let (op, path): (String, String)
+        switch listed {
+        case .trash: observer.finishEnumerating(upTo: nil); return
+        case .workingSet: (op, path) = ("all", "")
+        case .folder(let p): (op, path) = ("list", p)
+        }
+        Serve.call(op, path, as: Listing.self) { r in
             switch r {
             case .success(let l):
                 observer.didEnumerate(l.items.map(Item.init))
@@ -155,12 +171,12 @@ final class Enumerator: NSObject, NSFileProviderEnumerator {
     func enumerateChanges(for observer: NSFileProviderChangeObserver, from anchor: NSFileProviderSyncAnchor) {
         Serve.call("anchor", "", as: Anchor.self) { r in
             switch r {
-            case .success(let now) where Data(now.anchor.utf8) == anchor.rawValue || self.path == nil:
-                observer.finishEnumeratingChanges(upTo: NSFileProviderSyncAnchor(Data(now.anchor.utf8)), moreComing: false)
+            case .success(let now) where Data(now.anchor.utf8) == anchor.rawValue:
+                observer.finishEnumeratingChanges(upTo: anchor, moreComing: false)
             case .success:
                 observer.finishEnumeratingWithError(NSError(domain: NSFileProviderErrorDomain,
                                                             code: NSFileProviderError.syncAnchorExpired.rawValue))
-            case .failure(let e): observer.finishEnumeratingWithError(e.nsError(identifier(self.path ?? "")))
+            case .failure(let e): observer.finishEnumeratingWithError(e.nsError(.workingSet))
             }
         }
     }

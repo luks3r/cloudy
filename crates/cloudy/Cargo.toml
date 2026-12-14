@@ -21,6 +21,8 @@ trash.workspace = true
 # XPC listener for `cloudy serve` (ADR-0020).
 [target.'cfg(target_os = "macos")'.dependencies]
 block2.workspace = true
+# Times of `archive.links` symlinks (no-follow utimensat), ADR-0023.
+rustix.workspace = true
 
 [lints]
 workspace = true

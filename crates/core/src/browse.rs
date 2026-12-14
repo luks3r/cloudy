@@ -480,6 +480,9 @@ mod tests {
             size: 9,
             folder: false,
             since: 50,
+            modified: 40,
+            created: None,
+            verified: None,
         });
         let n = item(&s, &m, "Documents/2026-03/new.bin").unwrap();
         assert!(n.uploading);
@@ -494,8 +497,39 @@ mod tests {
             size: 3,
             folder: false,
             since: 50,
+            modified: 40,
+            created: None,
+            verified: None,
         });
         assert!(!item(&s, &m, "Documents/2026-01/a.pdf").unwrap().uploading);
+    }
+
+    #[test]
+    fn verified_item_reads_before_its_entry_exists() {
+        let (mut s, mut m) = fixture();
+        s.0.insert("Documents/new.bin", b"nine");
+        let up = crate::ports::Uploading {
+            dest: "Documents/new.bin".parse().unwrap(),
+            size: 4,
+            folder: false,
+            since: 50,
+            modified: 40,
+            created: Some(30),
+            verified: None,
+        };
+        let mut uploading = m.clone();
+        uploading.mark_uploading(&up);
+        m.mark_uploading(&crate::ports::Uploading {
+            verified: Some(sha(b"nine")),
+            ..up
+        });
+        assert_ne!(anchor(&m), anchor(&uploading));
+        let n = item(&s, &m, "Documents/new.bin").unwrap();
+        assert!(!n.uploading);
+        assert_eq!((n.modified, n.created), (40, 30));
+        let mut out = Vec::new();
+        fetch(&s, &m, "Documents/new.bin", &mut out).unwrap();
+        assert_eq!(out, b"nine");
     }
 
     #[test]

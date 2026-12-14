@@ -95,8 +95,8 @@ impl Manifest {
         self.entries.push(e);
     }
 
-    /// Show `u` as an item on its way up (ADR-0021), unless its path is
-    /// already archived.
+    /// Show `u` as an item on its way up (ADR-0021), or, once verified, as
+    /// archived (ADR-0023); never over a path already archived.
     pub fn mark_uploading(&mut self, u: &Uploading) {
         if self.by_dest.contains_key(&u.dest) {
             return;
@@ -106,14 +106,16 @@ impl Manifest {
             host: String::new(),
             source: PathBuf::new(),
             dest: u.dest.clone(),
-            sha256: Sha256::from_bytes([0; 32]),
+            sha256: u.verified.unwrap_or_else(|| Sha256::from_bytes([0; 32])),
             size: u.size,
             dedup: false,
             folder: u.folder,
-            modified: None,
-            created: None,
+            modified: Some(u.modified),
+            created: u.created,
         });
-        self.uploading = Some(u.dest.clone());
+        if u.verified.is_none() {
+            self.uploading = Some(u.dest.clone());
+        }
     }
 
     pub fn uploading(&self) -> Option<&ArchivePath> {

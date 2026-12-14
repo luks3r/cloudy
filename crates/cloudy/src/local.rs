@@ -311,15 +311,26 @@ impl LocalFiles for LocalFs {
     }
 
     /// macOS: to the item in the Finder domain. `symlink` fails if `at`
-    /// exists, so nothing is replaced.
-    fn leave_link(&self, at: &Path, dest: &ArchivePath) -> io::Result<()> {
+    /// exists, so nothing is replaced. The link takes the original's times
+    /// (macOS moves its birth time back along), so Finder sorts it as before.
+    fn leave_link(&self, at: &Path, dest: &ArchivePath, mtime: (i64, i64)) -> io::Result<()> {
         #[cfg(target_os = "macos")]
         {
-            std::os::unix::fs::symlink(crate::finder::domain_root()?.join(dest.as_str()), at)
+            use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, utimensat};
+            std::os::unix::fs::symlink(crate::finder::domain_root()?.join(dest.as_str()), at)?;
+            let t = Timespec {
+                tv_sec: mtime.0,
+                tv_nsec: mtime.1,
+            };
+            let times = Timestamps {
+                last_access: t,
+                last_modification: t,
+            };
+            Ok(utimensat(CWD, at, &times, AtFlags::SYMLINK_NOFOLLOW)?)
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (at, dest);
+            let _ = (at, dest, mtime);
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "archive.links needs the macOS Finder extension",
@@ -598,12 +609,14 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let at = d.path().join("report.pdf");
         let dest: ArchivePath = "Documents/2026-01/report.pdf".parse().unwrap();
-        LocalFs.leave_link(&at, &dest).unwrap();
+        LocalFs.leave_link(&at, &dest, (1_700_000_000, 5)).unwrap();
         let target = fs::read_link(&at).unwrap();
         assert!(
             target.ends_with("Library/CloudStorage/Cloudy-Archive/Documents/2026-01/report.pdf")
         );
-        assert!(LocalFs.leave_link(&at, &dest).is_err());
+        let meta = fs::symlink_metadata(&at).unwrap();
+        assert_eq!((meta.mtime(), meta.mtime_nsec()), (1_700_000_000, 5));
+        assert!(LocalFs.leave_link(&at, &dest, (0, 0)).is_err());
     }
 
     #[test]

@@ -296,7 +296,7 @@ fn real_main() -> Result<ExitCode> {
             ui.finish();
             let report = report?;
             #[cfg(target_os = "macos")]
-            finder::signal();
+            finder::signal(&[]);
             for e in &report.errors {
                 eprintln!("error: {e}");
             }

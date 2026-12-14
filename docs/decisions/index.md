@@ -24,3 +24,4 @@
 | [0020](0020-finder-read-only.md) | Finder: read-only Archive domain; `cloudy serve` speaks XPC in Rust (only `unsafe` module) | accepted |
 | [0021](0021-finder-uploads-and-links.md) | Finder: upload badges while archiving; optional symlinks left in Downloads (`archive.links`) | accepted |
 | [0022](0022-flat-archive-layout.md) | Flat `<Category>/<name>` layout, file dates in the manifest, `archive run <paths>` | accepted |
+| [0023](0023-seamless-swap.md) | Finder shows a verified item as archived (and cloudy waits for it) before the link replaces the original; links keep the original's mtime | accepted |

@@ -44,7 +44,8 @@ pub struct Item {
     /// Identity at scan time; `None` unless the item is acted on.
     #[serde(skip)]
     fingerprint: Option<Fingerprint>,
-    /// The file's own times, kept in the manifest (ADR-0022).
+    /// The item's own times (a folder's own mtime, not its newest entry's),
+    /// kept in the manifest (ADR-0022).
     #[serde(skip)]
     modified: u64,
     #[serde(skip)]
@@ -211,8 +212,8 @@ impl<L: LocalFiles> Planner<'_, L> {
             size: e.size,
             folder,
             action,
+            modified: u64::try_from(e.fingerprint.mtime.0).unwrap_or(e.modified),
             fingerprint: Some(e.fingerprint),
-            modified: e.modified,
             born: e.born,
         }))
     }
@@ -387,6 +388,9 @@ where
                 size: item.size,
                 folder: item.folder,
                 since: p.clock.now(),
+                modified: item.modified,
+                created: item.born,
+                verified: None,
             }),
         );
         p.progress.event(Event::Item {
@@ -415,6 +419,21 @@ where
                 // Uploaded bytes count toward the quota even if the commit refuses.
                 t.uploaded += item.size;
                 have.insert(dest.clone());
+                // Finder shows the archived item before the local one goes, so
+                // a link left in its place opens at once (ADR-0023).
+                let _ = p.state.set_uploading(
+                    &guard,
+                    Some(&Uploading {
+                        dest: dest.clone(),
+                        size: item.size,
+                        folder: item.folder,
+                        since: p.clock.now(),
+                        modified: item.modified,
+                        created: item.born,
+                        verified: Some(*sha256),
+                    }),
+                );
+                p.progress.event(Event::Verified);
                 if commit.commit(proof, dest, item, false, &mut known, &mut t)? {
                     t.archived += 1;
                 }
@@ -600,8 +619,9 @@ impl<L: LocalFiles, St: StateStore, C: Clock> Committer<'_, L, St, C> {
         match self.files.trash(Recorded::new(claim, src.clone())) {
             Ok(()) => {
                 t.freed += size;
+                let mtime = item.fingerprint.map_or((0, 0), |f| f.mtime);
                 if self.links
-                    && let Err(e) = self.files.leave_link(&src, dest)
+                    && let Err(e) = self.files.leave_link(&src, dest, mtime)
                 {
                     t.error(&src, format!("link: {e}"));
                 }
@@ -691,7 +711,7 @@ mod tests {
                 dev: 1,
                 ino: 1,
                 size: size as u64,
-                mtime: (0, 0),
+                mtime: (7, 0),
                 ctime: (0, 0),
                 tree: None,
             }
@@ -757,7 +777,7 @@ mod tests {
             self.trashed.borrow_mut().push(path);
             Ok(())
         }
-        fn leave_link(&self, at: &Path, dest: &ArchivePath) -> io::Result<()> {
+        fn leave_link(&self, at: &Path, dest: &ArchivePath, _: (i64, i64)) -> io::Result<()> {
             self.links
                 .borrow_mut()
                 .push((at.to_path_buf(), dest.clone()));
@@ -917,12 +937,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(r.run.outcome, Outcome::Success, "{:?}", r.errors);
-        // Cleared, then set for the one upload (the dedup needs none), then cleared.
+        // Cleared, then set for the one upload (the dedup needs none): first
+        // uploading, then verified before the swap; then cleared.
         let marks = state.uploading_log.borrow();
-        let set: Vec<_> = marks.iter().flatten().map(|u| u.dest.as_str()).collect();
-        assert_eq!(set.len(), 1);
-        assert!(set[0].ends_with("/a.pdf"), "{set:?}");
+        let set: Vec<_> = marks.iter().flatten().collect();
+        assert_eq!(set.len(), 2);
+        assert!(set[0].dest.as_str().ends_with("/a.pdf"), "{set:?}");
+        assert_eq!(
+            (set[0].verified, set[1].verified),
+            (None, Some(sha_of(b"same")))
+        );
+        assert_eq!(set[0].dest, set[1].dest);
         assert_eq!(marks.last(), Some(&None));
+        let set = [set[0].dest.as_str()];
         // A link for the original and for the duplicate, both to the one copy.
         let links = files.links.borrow();
         assert_eq!(links.len(), 2);

@@ -1,6 +1,6 @@
 # 0021 Finder: upload badges while archiving, optional links in Downloads
 
-Status: accepted
+Status: accepted (swap order and link times refined by 0023)
 
 Context: Phase 2 of the Finder plan (ADR-0020). The user wants a file being archived to show in Finder at once, with an upload badge, and the option to keep something at its old path in `~/Downloads`.
 

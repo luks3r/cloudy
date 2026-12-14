@@ -1,5 +1,5 @@
 // Cloudy host app: registers the Archive domain, then exits.
-// Usage: Cloudy add | remove | list | evict <archive path> | signal
+// Usage: Cloudy add | remove | list | evict <archive path> | signal [--wait]
 import FileProvider
 import Foundation
 
@@ -23,7 +23,13 @@ case "evict":
 case "signal":
     // Re-read the tree now (e.g. after `cloudy archive run`). Replicated
     // extensions are only asked for changes through the working set.
-    NSFileProviderManager(for: domain)!.signalEnumerator(for: .workingSet, completionHandler: report("signal"))
+    // `--wait`: return once Finder has caught up (ADR-0023).
+    let manager = NSFileProviderManager(for: domain)!
+    let wait = args.dropFirst().first == "--wait"
+    manager.signalEnumerator(for: .workingSet) { err in
+        if let err { report("signal")(err); return }
+        if wait { manager.waitForStabilization(completionHandler: report("signal")) } else { report("signal")(nil) }
+    }
 case "list":
     NSFileProviderManager.getDomainsWithCompletionHandler { domains, err in
         if let err { FileHandle.standardError.write(Data("list failed: \(err)\n".utf8)); exit(1) }
@@ -31,7 +37,7 @@ case "list":
         done.signal()
     }
 default:
-    FileHandle.standardError.write(Data("usage: Cloudy add | remove | list | evict <archive path> | signal\n".utf8))
+    FileHandle.standardError.write(Data("usage: Cloudy add | remove | list | evict <archive path> | signal [--wait]\n".utf8))
     exit(2)
 }
 _ = done.wait(timeout: .now() + 30)

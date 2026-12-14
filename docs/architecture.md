@@ -15,8 +15,10 @@ archive: lock ─▶ quota check ─▶ identify (.cloudy/archive-id) ─▶ pla
          dedup vs manifest; orphaned claims reported)
          ─▶ per item: <state>/uploading.json + Finder signal (badge, ADR-0021)
          ─▶ rclone copyto --immutable ─▶ :crypt over gdrive:<path>, under <prefix>/ (ADR-0013)
-         ─▶ cryptcheck = Verified ─▶ claim (rename + identity) ─▶ journal append+fsync (with file times)
-         = Recorded ─▶ OS trash ─▶ link at old path (`archive.links`, macOS)
+         ─▶ cryptcheck = Verified ─▶ uploading.json `verified` + `Cloudy signal --wait`
+         (Finder shows it archived; ADR-0023) ─▶ claim (rename + identity)
+         ─▶ journal append+fsync (with file times) = Recorded ─▶ OS trash
+         ─▶ link at old path with the original's mtime (`archive.links`, macOS)
          ─▶ macOS: `Cloudy signal` (Finder shows new items)
          ─▶ mirror journal to .cloudy/manifests/<writer-id>.jsonl (one document per machine)
 files:   Finder ─▶ Cloudy.app extension (sandboxed) ─XPC dev.cloudy.serve─▶ launchd starts
@@ -57,7 +59,7 @@ state: ~/.local/state/cloudy/{state.json, lock, writer-id, canary, archive-<id>.
 |---|---|
 | `rclone` | `ArchiveRemote` (crypt keys in env), `ArchiveStore` (prefix, archive id/key check, upload with live stats, compare/download, list/read, mirrors); provider flags |
 | `serve`, `xpc` | macOS `cloudy serve`: requests from the Finder extension; Mach service listener (the only `unsafe` code) |
-| `finder` | macOS: `Cloudy signal` per uploaded item and after `archive run` (best effort); Finder domain path for links |
+| `finder` | macOS: `Cloudy signal` per uploaded item, `signal --wait` (≤30 s) after its verify, and after `archive run` (best effort); Finder domain path for links |
 | `mount` | `cloudy mount`: stale-mount cleanup, exec rclone with VFS cache |
 | `restic` | `Snapshots` (command, JSON status + summary, JSON stderr to text, exit classification, canary, marker excludes) |
 | `local` | `LocalFiles` (scan, hash, claim/restore, OS trash, safe download target) |

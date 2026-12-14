@@ -20,7 +20,7 @@ profile = "gdrive"          # gdrive | proton_drive
 
 [archive]
 remote = "gdrive"
-path = "Archive"            # folder in the remote (default)
+path = "cloudy/archive"     # folder in the remote (default)
 encrypt = true              # default; rclone crypt, Drive sees only ciphertext names/contents
 # Without the password (and salt) the archive is unreadable: `cloudy setup` keeps them in Proton Pass.
 password_command = "security find-generic-password -s cloudy -a archive-password -w"
@@ -52,7 +52,7 @@ min_age_days = 30
 
 [backup]
 remote = "gdrive"
-repo_path = "restic/{host}" # folder inside the remote; {host} gives each machine its own repository
+repo_path = "cloudy/backup/{host}" # folder in the remote (default); {host} gives each machine its own repository
 # Linux: secret-tool lookup service cloudy account restic-password
 password_command = "security find-generic-password -s cloudy -a restic-password -w"
 paths = ["/Users/me/Documents", "/Users/me/Projects"]

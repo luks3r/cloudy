@@ -25,7 +25,7 @@ restic restore latest --target ~/restored --include /Users/me/Documents
 ## 3. Archive (rclone crypt)
 ```sh
 rclone config create archive crypt remote=gdrive:<archive.path, default cloudy/archive> password=<archive_password> password2=<archive_salt> --obscure
-rclone lsf archive:<archive.prefix>/          # Category/YYYY-MM/...
-rclone copy archive:<archive.prefix>/Documents/2026-01 ~/restored
+rclone lsf archive:<archive.prefix>/          # Category/name (older items: Category/YYYY-MM/name)
+rclone copy archive:<archive.prefix>/Documents ~/restored
 ```
 Original paths and SHA-256 of every archived item: `archive:<prefix>/.cloudy/manifests/*.jsonl` (one per machine). Folders (`"folder":true`) hash as SHA-256 over `<relative path>\0<file sha256>\n` in path order (ADR-0015).

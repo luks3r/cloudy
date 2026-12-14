@@ -399,7 +399,7 @@ mod tests {
         // One remote per body: `--immutable` refuses a second version.
         let remote = d.join(format!("remote-{body}"));
         let (cfg, store) = (test_cfg(&remote, false), test_store(&remote, false));
-        let items = archive::plan(&cfg, &LocalFs, &Manifest::default(), u64::MAX).unwrap();
+        let items = archive::plan(&cfg, &LocalFs, &Manifest::default(), u64::MAX, &[]).unwrap();
         let item = items.into_iter().find(|i| i.src == src).unwrap();
         let Action::Archive { dest, .. } = &item.action else {
             panic!("{item:?}")
@@ -501,7 +501,7 @@ mod tests {
         fs::write(src.join("sub/b.txt"), "bb").unwrap();
         let remote = d.join("remote");
         let (cfg, store) = (test_cfg(&remote, true), test_store(&remote, true));
-        let items = archive::plan(&cfg, &LocalFs, &Manifest::default(), u64::MAX).unwrap();
+        let items = archive::plan(&cfg, &LocalFs, &Manifest::default(), u64::MAX, &[]).unwrap();
         let item = items.into_iter().find(|i| i.src == src).unwrap();
         assert!(item.folder);
         let Action::Archive { dest, .. } = &item.action else {
@@ -577,7 +577,7 @@ mod tests {
         fs::write(src.join("a"), "a").unwrap();
         std::os::unix::fs::symlink("a", src.join("link")).unwrap();
         let cfg = test_cfg(&d.path().join("remote"), true);
-        let items = archive::plan(&cfg, &LocalFs, &Manifest::default(), u64::MAX).unwrap();
+        let items = archive::plan(&cfg, &LocalFs, &Manifest::default(), u64::MAX, &[]).unwrap();
         let item = items.into_iter().find(|i| i.src == src).unwrap();
         assert!(matches!(&item.action, Action::Skip { reason } if reason.contains("symlinks")));
     }
@@ -588,7 +588,7 @@ mod tests {
         fs::write(d.path().join("a"), "a").unwrap();
         std::os::unix::fs::symlink("a", d.path().join("left-link")).unwrap();
         let cfg = test_cfg(&d.path().join("remote"), true);
-        let items = archive::plan(&cfg, &LocalFs, &Manifest::default(), u64::MAX).unwrap();
+        let items = archive::plan(&cfg, &LocalFs, &Manifest::default(), u64::MAX, &[]).unwrap();
         assert!(items.iter().all(|i| !i.src.ends_with("left-link")));
     }
 
@@ -619,6 +619,8 @@ mod tests {
             size: 4,
             dedup: false,
             folder: true,
+            modified: None,
+            created: None,
         };
         let known = Manifest::from_documents([e.to_line().as_str()]);
         let store = test_store(&d.path().join("remote"), true);

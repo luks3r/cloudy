@@ -10,11 +10,12 @@ systemd timer / launchd StartCalendarInterval per job ──▶ cloudy {archive,
   macOS: launchd ──▶ ~/Applications/CloudyRunner.app ──spawn──▶ cloudy   (TCC identity, ADR-0008)
   macOS: cloudy holds `caffeinate -i -w <pid>` while running; rotates $CLOUDY_LOG_FILE at 5 MB
 
-archive: lock ─▶ quota check ─▶ identify (.cloudy/archive-id) ─▶ plan (rules, age,
-         category, fingerprint, sha256, dedup vs manifest; orphaned claims reported)
+archive: lock ─▶ quota check ─▶ identify (.cloudy/archive-id) ─▶ plan (all items or
+         `<paths>`; rules, age, `<Category>/<name>` (ADR-0022), fingerprint, sha256,
+         dedup vs manifest; orphaned claims reported)
          ─▶ per item: <state>/uploading.json + Finder signal (badge, ADR-0021)
          ─▶ rclone copyto --immutable ─▶ :crypt over gdrive:<path>, under <prefix>/ (ADR-0013)
-         ─▶ cryptcheck = Verified ─▶ claim (rename + identity) ─▶ journal append+fsync
+         ─▶ cryptcheck = Verified ─▶ claim (rename + identity) ─▶ journal append+fsync (with file times)
          = Recorded ─▶ OS trash ─▶ link at old path (`archive.links`, macOS)
          ─▶ macOS: `Cloudy signal` (Finder shows new items)
          ─▶ mirror journal to .cloudy/manifests/<writer-id>.jsonl (one document per machine)
@@ -44,7 +45,7 @@ state: ~/.local/state/cloudy/{state.json, lock, writer-id, canary, archive-<id>.
 | `config` | TOML schema → valid `Config` (remotes resolved, `Encryption` enum) |
 | `remote` | `Profile` (provider limits as data), resolved `Remote` |
 | `rules` | archive rules, built-ins, `decide` (ADR-0011) |
-| `category` | category + `YYYY-MM` of a file |
+| `category` | category of a file |
 | `manifest` | archive entries, per-document parsing, sha/dest indexes, malformed-line count |
 | `state` | run history, backup marks (last success/prune/check, canary), quota: 24 h block after a provider refusal, else upload ledger |
 | `ports` | `ArchiveStore`, `LocalFiles`, `StateStore`, `Snapshots`, `Clock`, `Progress` (steps, items; ADR-0017); proof tokens `Verified`, `Recorded`; `Uploading` (ADR-0021) |

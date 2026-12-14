@@ -31,8 +31,9 @@ final class Item: NSObject, NSFileProviderItem {
         node.folder ? .folder : (UTType(filenameExtension: (node.name as NSString).pathExtension) ?? .data)
     }
     var documentSize: NSNumber? { node.folder ? nil : NSNumber(value: node.size) }
-    var creationDate: Date? { Date(timeIntervalSince1970: TimeInterval(node.modified)) }
-    var contentModificationDate: Date? { creationDate }
+    // The file's own times, as recorded at archive time (ADR-0022).
+    var creationDate: Date? { Date(timeIntervalSince1970: TimeInterval(node.created ?? node.modified)) }
+    var contentModificationDate: Date? { Date(timeIntervalSince1970: TimeInterval(node.modified)) }
     var capabilities: NSFileProviderItemCapabilities {
         if isUploading { return [] }  // nothing to read until it is archived
         return node.folder ? [.allowsReading, .allowsContentEnumerating] : [.allowsReading]

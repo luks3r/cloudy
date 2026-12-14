@@ -10,6 +10,7 @@ struct Node: Decodable {
     let folder: Bool
     let size: Int64
     let modified: Int64
+    let created: Int64?
     let version: String
     /// On its way up (ADR-0021); absent = false.
     let uploading: Bool?

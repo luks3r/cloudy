@@ -1,8 +1,6 @@
-//! Archive layout: `<Category>/<YYYY-MM>/<name>`.
+//! Archive layout: `<Category>/<name>`; dates live in the manifest (ADR-0022).
 
 use std::path::Path;
-
-use crate::types::DAY_SECS;
 
 /// Re-downloadable installers and images: skipped by a built-in rule
 /// (`rules`), and the `Installers` category when a rule archives them.
@@ -63,30 +61,9 @@ pub fn category(name: &str) -> &'static str {
         .map_or("Other", |(cat, _)| cat)
 }
 
-/// `YYYY-MM` (UTC) for unix seconds. Civil-from-days, H. Hinnant.
-pub fn year_month(secs: u64) -> String {
-    let days = i64::try_from(secs / DAY_SECS).unwrap_or(i64::MAX / 2);
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    format!("{year:04}-{month:02}")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn year_month_known_dates() {
-        assert_eq!(year_month(0), "1970-01");
-        assert_eq!(year_month(951_782_400), "2000-02"); // 2000-02-29
-        assert_eq!(year_month(1_709_251_200), "2024-03"); // 2024-03-01
-    }
 
     #[test]
     fn categories() {

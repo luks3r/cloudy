@@ -215,6 +215,8 @@ mod tests {
             size: 1,
             dedup: false,
             folder: false,
+            modified: None,
+            created: None,
         };
         let held = s.lock().unwrap();
         s.append_journal(&held, &id, &e).unwrap();

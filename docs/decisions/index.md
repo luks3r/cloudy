@@ -23,3 +23,4 @@
 | [0019](0019-file-provider-ipc.md) | File Provider ↔ cloudy over an on-demand XPC Mach service; contents as file descriptors | accepted (spike) |
 | [0020](0020-finder-read-only.md) | Finder: read-only Archive domain; `cloudy serve` speaks XPC in Rust (only `unsafe` module) | accepted |
 | [0021](0021-finder-uploads-and-links.md) | Finder: upload badges while archiving; optional symlinks left in Downloads (`archive.links`) | accepted |
+| [0022](0022-flat-archive-layout.md) | Flat `<Category>/<name>` layout, file dates in the manifest, `archive run <paths>` | accepted |

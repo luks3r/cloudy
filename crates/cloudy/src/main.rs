@@ -28,7 +28,7 @@ mod xpc;
 
 use std::{ffi::OsString, io::IsTerminal, path::PathBuf, process::ExitCode};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use cloudy_core::{
     archive::{self, Action, Ports},
@@ -126,12 +126,16 @@ enum ArchiveCmd {
     Plan {
         #[arg(long)]
         json: bool,
+        /// Only these top-level items of a source [default: all]
+        paths: Vec<PathBuf>,
     },
     /// Upload, verify, record, then move local files to the OS trash.
     Run {
         /// Print the run record as JSON (default when not on a terminal).
         #[arg(long)]
         json: bool,
+        /// Only these top-level items of a source [default: all]
+        paths: Vec<PathBuf>,
     },
     /// Search archived files by name or archive path.
     Find {
@@ -268,7 +272,8 @@ fn real_main() -> Result<ExitCode> {
                 restore::interactive(&restic(&cfg, &host)?, snapshot, &paths::downloads_dir())?;
             println!("restored into {}", target.display());
         }
-        Cmd::Archive(ArchiveCmd::Run { json }) => {
+        Cmd::Archive(ArchiveCmd::Run { json, paths }) => {
+            let only = absolute(paths)?;
             let cfg = load()?;
             let host = config_file::host(&cfg);
             let a = cfg.archive()?;
@@ -287,7 +292,7 @@ fn real_main() -> Result<ExitCode> {
                 clock: &clock,
                 progress: &progress,
             };
-            let report = archive::run(a, &host, &ports);
+            let report = archive::run(a, &host, &ports, &only);
             ui.finish();
             let report = report?;
             #[cfg(target_os = "macos")]
@@ -303,11 +308,12 @@ fn real_main() -> Result<ExitCode> {
             }
             return finish(&report.run, json);
         }
-        Cmd::Archive(ArchiveCmd::Plan { json }) => {
+        Cmd::Archive(ArchiveCmd::Plan { json, paths }) => {
+            let only = absolute(paths)?;
             let cfg = load()?;
             let store = RcloneStore::open(cfg.archive()?)?;
             let known = archive::open(&store, &state, false)?.manifest;
-            let items = archive::plan(cfg.archive()?, &LocalFs, &known, clock())?;
+            let items = archive::plan(cfg.archive()?, &LocalFs, &known, clock(), &only)?;
             print_plan(&items, json)?;
         }
         Cmd::Archive(ArchiveCmd::Find { query, json }) => {
@@ -341,6 +347,15 @@ fn real_main() -> Result<ExitCode> {
 
 /// Print the run (summary on a terminal, else JSON); exit code from its
 /// outcome.
+/// Selected items as source entries are named: absolute, not resolved
+/// (a symlinked source keeps its path).
+fn absolute(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
+    paths
+        .into_iter()
+        .map(|p| std::path::absolute(&p).with_context(|| format!("{}", p.display())))
+        .collect()
+}
+
 fn finish(run: &Run, json: bool) -> Result<ExitCode> {
     if json || !std::io::stdout().is_terminal() {
         println!("{}", serde_json::to_string(run)?);

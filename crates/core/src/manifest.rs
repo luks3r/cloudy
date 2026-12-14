@@ -32,9 +32,23 @@ pub struct Entry {
     /// A whole folder; `sha256` is its tree hash (ADR-0015).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub folder: bool,
+    /// The local file's own times (ADR-0022); older entries lack them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created: Option<u64>,
 }
 
 impl Entry {
+    /// Last change of the content; archive time for older entries.
+    pub fn modified(&self) -> u64 {
+        self.modified.unwrap_or(self.archived_at)
+    }
+
+    pub fn created(&self) -> u64 {
+        self.created.unwrap_or_else(|| self.modified())
+    }
+
     /// One JSONL line, newline included.
     pub fn to_line(&self) -> String {
         // Serializing this plain struct cannot fail.
@@ -96,6 +110,8 @@ impl Manifest {
             size: u.size,
             dedup: false,
             folder: u.folder,
+            modified: None,
+            created: None,
         });
         self.uploading = Some(u.dest.clone());
     }
@@ -120,6 +136,19 @@ impl Manifest {
     /// Content hash stored at `dest`.
     pub fn sha_at(&self, dest: &ArchivePath) -> Option<&Sha256> {
         self.by_dest.get(dest)
+    }
+
+    /// `dest` holds content, or lies inside an archived folder or under a
+    /// folder of the layout.
+    pub fn occupies(&self, dest: &ArchivePath) -> bool {
+        if self.by_dest.contains_key(dest) {
+            return true;
+        }
+        let dir = format!("{}/", dest.as_str());
+        self.by_dest.keys().any(|d| {
+            let d = d.as_str();
+            d.starts_with(&dir) || dest.as_str().starts_with(&format!("{d}/"))
+        })
     }
 
     /// The first entry that put content at `dest`.
@@ -162,6 +191,8 @@ mod tests {
             size: 1,
             dedup: false,
             folder: false,
+            modified: None,
+            created: None,
         }
     }
 

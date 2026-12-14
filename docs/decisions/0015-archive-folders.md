@@ -1,6 +1,6 @@
 # 0015 Archive whole folders as one unit
 
-Status: accepted (resolves 0006's "directories" revisit)
+Status: accepted (resolves 0006's "directories" revisit; `<YYYY-MM>` level superseded by 0022)
 
 Context: Most of a Downloads folder's size is folders (unpacked archives, projects). Per-file archiving inside them would scatter one thing across categories and months.
 

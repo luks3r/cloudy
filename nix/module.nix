@@ -2,6 +2,7 @@
 # `cloudy <job> run` per configured job (systemd user timer on Linux,
 # launchd agent on macOS, optionally via CloudyRunner.app for TCC: ADR-0008).
 # With `settings.archive.mount`, also keeps `cloudy mount` running (ADR-0013).
+# macOS `files.enable`: `cloudy serve` for the Finder extension (ADR-0020).
 # Settings schema: examples/config.toml. ADR-0003.
 { self }:
 {
@@ -130,6 +131,12 @@ in
 
     schedule = lib.mapAttrs scheduleOption jobDefaults;
 
+    files.enable = lib.mkEnableOption ''
+      macOS: the launchd agent `cloudy serve` (Mach service `dev.cloudy.serve`,
+      started on demand) that the Finder extension in `macos/Cloudy` reads the
+      archive through. Install the app with `macos/Cloudy/build.sh install`
+    '';
+
     macosRunner = lib.mkOption {
       type = lib.types.nullOr (lib.types.strMatching "/.*\\.app");
       default = null;
@@ -184,6 +191,29 @@ in
             EnvironmentVariables.CLOUDY_LOG_FILE = logFile "mount";
             StandardOutPath = logFile "mount";
             StandardErrorPath = logFile "mount";
+          };
+        };
+      })
+
+      # No TCC needs: it reads the state dir and talks to rclone only.
+      (lib.mkIf (isDarwin && cfg.files.enable) {
+        assertions = [
+          {
+            assertion = cfg.settings ? archive;
+            message = "services.cloudy.files.enable needs settings.archive";
+          }
+        ];
+        launchd.agents.cloudy-serve = {
+          enable = true;
+          config = {
+            ProgramArguments = [
+              exe
+              "serve"
+            ];
+            MachServices."dev.cloudy.serve" = true;
+            EnvironmentVariables.CLOUDY_LOG_FILE = logFile "serve";
+            StandardOutPath = logFile "serve";
+            StandardErrorPath = logFile "serve";
           };
         };
       })

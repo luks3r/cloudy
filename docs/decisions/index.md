@@ -21,3 +21,4 @@
 | [0017](0017-progress-output.md) | Progress port; summary on a terminal, JSON otherwise | accepted |
 | [0018](0018-macos-file-provider.md) | macOS hydration: File Provider extension signed with a free Apple Development cert | accepted (spike) |
 | [0019](0019-file-provider-ipc.md) | File Provider ↔ cloudy over an on-demand XPC Mach service; contents as file descriptors | accepted (spike) |
+| [0020](0020-finder-read-only.md) | Finder: read-only Archive domain; `cloudy serve` speaks XPC in Rust (only `unsafe` module) | accepted |

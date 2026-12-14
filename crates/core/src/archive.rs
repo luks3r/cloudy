@@ -752,6 +752,12 @@ mod tests {
         fn download(&self, _: &ArchivePath, _: &Path, _: bool) -> Result<(), StoreError> {
             Ok(())
         }
+        fn list(&self, _: &ArchivePath) -> Result<Vec<crate::ports::Listed>, StoreError> {
+            Ok(Vec::new())
+        }
+        fn read(&self, _: &ArchivePath, _: &mut dyn io::Write) -> Result<Sha256, StoreError> {
+            Err(StoreError::Failed("not in archive tests".into()))
+        }
         fn mirrors(&self) -> Result<Vec<String>, StoreError> {
             Ok(Vec::new())
         }

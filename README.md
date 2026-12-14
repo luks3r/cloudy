@@ -16,6 +16,7 @@ services.cloudy = {
   enable = true;
   settings = { /* examples/config.toml as Nix */ };
   macosRunner = "${config.home.homeDirectory}/Applications/CloudyRunner.app"; # macOS, docs/macos-runner.md
+  files.enable = true; # macOS: archive in Finder, docs/macos-files.md
 };
 ```
 Without Nix: `cargo build --release`, put `restic`, `rclone`, `fzf` on PATH, write `~/.config/cloudy/config.toml` (`examples/config.toml`), schedule `cloudy backup run` / `cloudy archive run`.
@@ -34,5 +35,6 @@ Without Nix: `cargo build --release`, put `restic`, `rclone`, `fzf` on PATH, wri
 | `cloudy archive plan` | what the next archive run would move, and why not the rest |
 | `cloudy archive find <text>` / `get <path>` | search the archive manifest / download a file or folder |
 | `cloudy restic <args>` | plain restic against this machine's repository |
+| Finder → Locations → Cloudy (macOS) | browse the archive; files download on open, Remove Download frees space |
 
 Losing everything else: `docs/recovery.md`.

@@ -16,9 +16,13 @@ mod rclone;
 mod restic;
 mod restore;
 mod secrets;
+#[cfg(target_os = "macos")]
+mod serve;
 mod setup;
 mod state_file;
 mod ui;
+#[cfg(target_os = "macos")]
+mod xpc;
 
 use std::{ffi::OsString, io::IsTerminal, path::PathBuf, process::ExitCode};
 
@@ -80,6 +84,9 @@ enum Cmd {
     },
     /// Mount the archive at `archive.mount.point` (foreground; for a service).
     Mount,
+    /// Answer the Finder extension over XPC (launchd starts it on demand).
+    #[cfg(target_os = "macos")]
+    Serve,
     /// Once per machine: secrets (Proton Pass + keychain), Drive sign-in,
     /// repository. Interactive; safe to repeat.
     Setup,
@@ -223,6 +230,11 @@ fn real_main() -> Result<ExitCode> {
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("no [archive.mount] in config"))?;
             mount::run(a, m, &paths::cache_dir().join("rclone"))?;
+        }
+        #[cfg(target_os = "macos")]
+        Cmd::Serve => {
+            let store = RcloneStore::open(load()?.archive()?)?;
+            serve::run(serve::Server::new(store, state));
         }
         Cmd::Config(ConfigCmd::Show) => print!("{}", toml::to_string_pretty(&load()?)?),
         Cmd::Backup(BackupCmd::Run { dry_run, json }) => {

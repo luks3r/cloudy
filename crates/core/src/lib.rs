@@ -5,6 +5,7 @@
 
 pub mod archive;
 pub mod backup;
+pub mod browse;
 pub mod category;
 pub mod config;
 pub mod error;

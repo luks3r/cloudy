@@ -7,6 +7,7 @@ Pre-alpha, single user. Results over polish.
 - `crates/core/` — domain, ports, use cases; no IO (ADR-0010). `crates/cloudy/` — adapters + CLI. Module docs live in `//!` headers; read them before editing a module.
 - `nix/module.nix` — HM module (`services.cloudy`). `flake.nix` — package, module, devShell.
 - `macos/CloudyRunner/` — TCC runner app (ADR-0008). Build/grant: `docs/macos-runner.md`.
+- `macos/Cloudy/` — Finder File Provider app over `cloudy serve` (ADR-0020). Build/install: `docs/macos-files.md`.
 - `examples/config.toml` — reference config; keep in sync with `crates/core/src/config.rs`.
 - `docs/architecture.md` — current state. `docs/decisions/index.md` — ADR list. `docs/vision.md` — long-term goals.
 - `README.md` — user guide. `docs/recovery.md` — data back with plain rclone/restic; update when layout or secrets change.

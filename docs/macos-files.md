@@ -6,6 +6,8 @@ Why: ADR-0018, 0019, 0020. Archived files show in Finder under Locations → Clo
 2. Build + install: `macos/Cloudy/build.sh install` → `~/Applications/Cloudy.app`, registers the extension, restarts `fileproviderd` (other File Provider apps reconnect within seconds), adds the domain. Rerun only when `macos/Cloudy` changes.
 3. Check: `ls ~/Library/CloudStorage/Cloudy-Archive` lists `<Category>/<YYYY-MM>/…`; opening a file downloads it; `ls -lO` shows `dataless` for files not downloaded.
 
+While `archive run` uploads a file it shows in Finder with an upload badge (not openable until archived). `archive.links = true` leaves a symlink at the file's old path in `~/Downloads`, pointing at it here (ADR-0021).
+
 Host commands: `~/Applications/Cloudy.app/Contents/MacOS/Cloudy add | remove | list | evict <archive path> | signal` (`signal`: show newly archived items now, `archive run` does it itself; after pointing `settings.archive` at another archive: `remove`, then `add`).
 
 Trouble:

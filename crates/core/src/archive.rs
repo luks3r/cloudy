@@ -22,7 +22,7 @@ use crate::{
     manifest::{Entry, Manifest},
     ports::{
         ArchiveStore, Clock, Comparison, EntryKind, Event, Fingerprint, LocalFiles, Progress,
-        Recorded, Scanned, StateStore, StoreError, Verified,
+        Recorded, Scanned, StateStore, StoreError, Uploading, Verified,
     },
     rules::{self, Decision},
     state::{Job, Outcome, Run},
@@ -140,6 +140,7 @@ impl<L: LocalFiles> Planner<'_, L> {
             } => return Ok(skip("folder holds symlinks, special or unreadable files")),
             EntryKind::Dir { files: 0, .. } => return Ok(skip("folder without files")),
             EntryKind::Other => return Ok(skip("not a regular file")),
+            EntryKind::Link => return Ok(None),
             EntryKind::Dir { .. } | EntryKind::File => {}
         }
         if e.size == 0 && !folder {
@@ -320,7 +321,10 @@ where
         id: &id,
         host,
         clock: p.clock,
+        links: cfg.links,
     };
+    // Badges only: a failure to record them never stops a run.
+    let _ = p.state.set_uploading(&guard, None);
 
     let orphans = items.iter().filter(|i| i.action == Action::Orphan).count();
     for item in items.iter().filter(|i| i.action == Action::Orphan) {
@@ -337,6 +341,15 @@ where
             continue;
         };
         n += 1;
+        let _ = p.state.set_uploading(
+            &guard,
+            Some(&Uploading {
+                dest: dest.clone(),
+                size: item.size,
+                folder: item.folder,
+                since: p.clock.now(),
+            }),
+        );
         p.progress.event(Event::Item {
             verb: "archiving",
             n,
@@ -370,7 +383,9 @@ where
             Ok(None) => t.fail(&item.src, "remote copy does not match; kept local"),
             Err(e) => t.fail(&item.src, format!("verify: {e}")),
         }
+        let _ = p.state.set_uploading(&guard, None);
     }
+    let _ = p.state.set_uploading(&guard, None);
     n = 0;
     for item in &items {
         let (Action::Dedup { dest, sha256 }, Some(fp)) = (&item.action, item.fingerprint) else {
@@ -493,6 +508,7 @@ struct Committer<'a, L, St: StateStore, C> {
     id: &'a ArchiveId,
     host: &'a Host,
     clock: &'a C,
+    links: bool,
 }
 
 impl<L: LocalFiles, St: StateStore, C: Clock> Committer<'_, L, St, C> {
@@ -541,7 +557,14 @@ impl<L: LocalFiles, St: StateStore, C: Clock> Committer<'_, L, St, C> {
         }
         known.insert(entry);
         match self.files.trash(Recorded::new(claim, src.clone())) {
-            Ok(()) => t.freed += size,
+            Ok(()) => {
+                t.freed += size;
+                if self.links
+                    && let Err(e) = self.files.leave_link(&src, dest)
+                {
+                    t.error(&src, format!("link: {e}"));
+                }
+            }
             // Back at src; the next run sees a duplicate and retries.
             Err(e) => t.error(&src, format!("trash: {e}")),
         }
@@ -609,6 +632,7 @@ mod tests {
         files: RefCell<BTreeMap<PathBuf, Vec<u8>>>,
         dirs: Vec<PathBuf>,
         trashed: RefCell<Vec<PathBuf>>,
+        links: RefCell<Vec<(PathBuf, ArchivePath)>>,
     }
 
     impl Files {
@@ -690,6 +714,12 @@ mod tests {
         fn trash(&self, file: Recorded<Self::Claim>) -> io::Result<()> {
             let ((path, _), _) = file.into_parts();
             self.trashed.borrow_mut().push(path);
+            Ok(())
+        }
+        fn leave_link(&self, at: &Path, dest: &ArchivePath) -> io::Result<()> {
+            self.links
+                .borrow_mut()
+                .push((at.to_path_buf(), dest.clone()));
             Ok(())
         }
         fn receive(
@@ -784,14 +814,24 @@ mod tests {
             min_age_days: Days(7),
             partial_suffixes: vec![".part".into()],
             rules: Vec::new(),
+            links: false,
         }
     }
 
     fn go(files: &Files, store: &Store, state: &Mem) -> Result<Report, Error> {
+        go_with(&cfg(), files, store, state)
+    }
+
+    fn go_with(
+        cfg: &ArchiveConfig,
+        files: &Files,
+        store: &Store,
+        state: &Mem,
+    ) -> Result<Report, Error> {
         let clock = || NOW;
         let host = "test".parse().unwrap();
         run(
-            &cfg(),
+            cfg,
             &host,
             &Ports {
                 store,
@@ -818,6 +858,33 @@ mod tests {
                 .borrow()
                 .contains_key(Path::new("/src/c.zip.part"))
         );
+    }
+
+    #[test]
+    fn marks_uploads_and_leaves_links() {
+        let files = Files::with(&[("a.pdf", "same"), ("b.pdf", "same")]);
+        let (store, state) = (Store::new(&files), Mem::default());
+        let r = go_with(
+            &ArchiveConfig {
+                links: true,
+                ..cfg()
+            },
+            &files,
+            &store,
+            &state,
+        )
+        .unwrap();
+        assert_eq!(r.run.outcome, Outcome::Success, "{:?}", r.errors);
+        // Cleared, then set for the one upload (the dedup needs none), then cleared.
+        let marks = state.uploading_log.borrow();
+        let set: Vec<_> = marks.iter().flatten().map(|u| u.dest.as_str()).collect();
+        assert_eq!(set.len(), 1);
+        assert!(set[0].ends_with("/a.pdf"), "{set:?}");
+        assert_eq!(marks.last(), Some(&None));
+        // A link for the original and for the duplicate, both to the one copy.
+        let links = files.links.borrow();
+        assert_eq!(links.len(), 2);
+        assert!(links.iter().all(|(_, d)| d.as_str() == set[0]));
     }
 
     #[test]

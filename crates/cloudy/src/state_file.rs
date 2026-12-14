@@ -10,7 +10,7 @@ use std::{
 
 use cloudy_core::{
     manifest::Entry,
-    ports::StateStore,
+    ports::{StateStore, Uploading},
     state::State,
     types::{ArchiveId, WriterId},
 };
@@ -128,6 +128,35 @@ impl StateStore for JsonState {
         f.write_all(line.as_bytes())?;
         f.sync_data()
     }
+
+    fn set_uploading(&self, _: &Held, item: Option<&Uploading>) -> io::Result<()> {
+        let path = self.dir.join("uploading.json");
+        match item {
+            None => match fs::remove_file(&path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                r => r,
+            },
+            Some(u) => {
+                self.create_dir()?;
+                let tmp = self.dir.join("uploading.json.tmp");
+                fs::write(&tmp, serde_json::to_vec(u)?)?;
+                fs::rename(&tmp, path)
+            }
+        }
+    }
+
+    /// A leftover file from a killed run is ignored: only a held job lock
+    /// makes it current.
+    fn uploading(&self) -> io::Result<Option<Uploading>> {
+        let Ok(lock) = File::open(self.dir.join("lock")) else {
+            return Ok(None);
+        };
+        if lock.try_lock_shared().is_ok() {
+            return Ok(None); // no job running
+        }
+        let text = read_or_empty(&self.dir.join("uploading.json"))?;
+        Ok(serde_json::from_str(&text).ok())
+    }
 }
 
 /// `bytes` random bytes as hex, from the OS.
@@ -149,6 +178,27 @@ mod tests {
     use cloudy_core::manifest::Manifest;
 
     use super::*;
+
+    #[test]
+    fn uploading_counts_only_while_a_job_holds_the_lock() {
+        let d = tempfile::tempdir().unwrap();
+        let s = JsonState::new(d.path().to_path_buf());
+        let u = Uploading {
+            dest: "Documents/2026-01/a.pdf".parse().unwrap(),
+            size: 3,
+            folder: false,
+            since: 1,
+        };
+        let held = s.lock().unwrap();
+        s.set_uploading(&held, Some(&u)).unwrap();
+        assert_eq!(s.uploading().unwrap(), Some(u));
+        drop(held); // a killed run leaves the file behind
+        assert_eq!(s.uploading().unwrap(), None);
+        let held = s.lock().unwrap();
+        s.set_uploading(&held, None).unwrap();
+        s.set_uploading(&held, None).unwrap();
+        assert_eq!(s.uploading().unwrap(), None);
+    }
 
     #[test]
     fn append_repairs_unterminated_tail() {

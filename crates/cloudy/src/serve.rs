@@ -87,7 +87,15 @@ impl<S: ArchiveStore, St: StateStore> Server<S, St> {
             c.manifest = Arc::new(archive::merged(&journal, &c.mirrors));
             c.journal = journal;
         }
-        Ok(Arc::clone(&c.manifest))
+        // A running `archive run` shows its current upload (ADR-0021).
+        match self.state.uploading() {
+            Ok(Some(u)) => {
+                let mut m = (*c.manifest).clone();
+                m.mark_uploading(&u);
+                Ok(Arc::new(m))
+            }
+            Ok(None) | Err(_) => Ok(Arc::clone(&c.manifest)),
+        }
     }
 
     /// Answer one request with its JSON result.

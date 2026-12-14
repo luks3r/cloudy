@@ -7,7 +7,7 @@ use std::{
 
 use crate::{
     manifest::Entry,
-    ports::StateStore,
+    ports::{StateStore, Uploading},
     state::State,
     types::{ArchiveId, WriterId},
 };
@@ -17,6 +17,7 @@ pub struct Mem {
     pub state: RefCell<State>,
     pub journal: RefCell<String>,
     pub fail_append: Cell<bool>,
+    pub uploading_log: RefCell<Vec<Option<Uploading>>>,
 }
 
 impl StateStore for Mem {
@@ -46,5 +47,12 @@ impl StateStore for Mem {
         }
         self.journal.borrow_mut().push_str(&e.to_line());
         Ok(())
+    }
+    fn set_uploading(&self, (): &(), item: Option<&Uploading>) -> io::Result<()> {
+        self.uploading_log.borrow_mut().push(item.cloned());
+        Ok(())
+    }
+    fn uploading(&self) -> io::Result<Option<Uploading>> {
+        Ok(self.uploading_log.borrow().last().cloned().flatten())
     }
 }

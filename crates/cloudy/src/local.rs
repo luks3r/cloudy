@@ -14,7 +14,7 @@ use cloudy_core::{
     Error,
     archive::CLAIM_DIR_PREFIX,
     ports::{EntryKind, Fingerprint, LocalFiles, Recorded, Scanned, Verified},
-    types::{RelPath, Sha256},
+    types::{ArchivePath, RelPath, Sha256},
 };
 use sha2::Digest;
 
@@ -226,6 +226,8 @@ impl LocalFiles for LocalFs {
                     name,
                     kind: if ft.is_file() {
                         EntryKind::File
+                    } else if ft.is_symlink() {
+                        EntryKind::Link
                     } else {
                         EntryKind::Other
                     },
@@ -305,6 +307,23 @@ impl LocalFiles for LocalFs {
                 claim.restore(&src)?;
                 Err(e)
             }
+        }
+    }
+
+    /// macOS: to the item in the Finder domain. `symlink` fails if `at`
+    /// exists, so nothing is replaced.
+    fn leave_link(&self, at: &Path, dest: &ArchivePath) -> io::Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            std::os::unix::fs::symlink(crate::finder::domain_root()?.join(dest.as_str()), at)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (at, dest);
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "archive.links needs the macOS Finder extension",
+            ))
         }
     }
 
@@ -561,6 +580,30 @@ mod tests {
         let items = archive::plan(&cfg, &LocalFs, &Manifest::default(), u64::MAX).unwrap();
         let item = items.into_iter().find(|i| i.src == src).unwrap();
         assert!(matches!(&item.action, Action::Skip { reason } if reason.contains("symlinks")));
+    }
+
+    #[test]
+    fn top_level_symlinks_are_not_planned() {
+        let d = tempfile::tempdir().unwrap();
+        fs::write(d.path().join("a"), "a").unwrap();
+        std::os::unix::fs::symlink("a", d.path().join("left-link")).unwrap();
+        let cfg = test_cfg(&d.path().join("remote"), true);
+        let items = archive::plan(&cfg, &LocalFs, &Manifest::default(), u64::MAX).unwrap();
+        assert!(items.iter().all(|i| !i.src.ends_with("left-link")));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn leave_link_points_into_the_finder_domain_and_never_replaces() {
+        let d = tempfile::tempdir().unwrap();
+        let at = d.path().join("report.pdf");
+        let dest: ArchivePath = "Documents/2026-01/report.pdf".parse().unwrap();
+        LocalFs.leave_link(&at, &dest).unwrap();
+        let target = fs::read_link(&at).unwrap();
+        assert!(
+            target.ends_with("Library/CloudStorage/Cloudy-Archive/Documents/2026-01/report.pdf")
+        );
+        assert!(LocalFs.leave_link(&at, &dest).is_err());
     }
 
     #[test]

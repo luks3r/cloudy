@@ -34,8 +34,12 @@ final class Item: NSObject, NSFileProviderItem {
     var creationDate: Date? { Date(timeIntervalSince1970: TimeInterval(node.modified)) }
     var contentModificationDate: Date? { creationDate }
     var capabilities: NSFileProviderItemCapabilities {
-        node.folder ? [.allowsReading, .allowsContentEnumerating] : [.allowsReading]
+        if isUploading { return [] }  // nothing to read until it is archived
+        return node.folder ? [.allowsReading, .allowsContentEnumerating] : [.allowsReading]
     }
+    // Upload badge while `archive run` uploads it (ADR-0021).
+    var isUploading: Bool { node.uploading ?? false }
+    var isUploaded: Bool { !isUploading }
     // Download on open; "Remove Download" frees the space again.
     var contentPolicy: NSFileProviderContentPolicy { .downloadLazily }
     var itemVersion: NSFileProviderItemVersion {

@@ -124,6 +124,9 @@ pub struct ArchiveConfig {
     pub partial_suffixes: Vec<String>,
     /// Checked before the built-in rules (ADR-0011).
     pub rules: Vec<Rule>,
+    /// Leave a symlink at each archived item's old path, pointing at it in
+    /// the Finder domain (macOS, ADR-0021).
+    pub links: bool,
 }
 
 /// Archive encryption (ADR-0006). On by default; turning it off is explicit.
@@ -236,6 +239,8 @@ struct RawArchive {
     partial_suffixes: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     rules: Vec<Rule>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    links: bool,
 }
 
 fn default_pack_size_mib() -> PackSizeMib {
@@ -346,6 +351,7 @@ impl TryFrom<RawConfig> for Config {
                     sources: a.sources,
                     min_age_days: a.min_age_days,
                     partial_suffixes: a.partial_suffixes,
+                    links: a.links,
                     rules: a.rules,
                 })
             })
@@ -403,6 +409,7 @@ impl From<Config> for RawConfig {
                     min_age_days: a.min_age_days,
                     partial_suffixes: a.partial_suffixes,
                     rules: a.rules,
+                    links: a.links,
                 }
             }),
         }

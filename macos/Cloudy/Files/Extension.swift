@@ -94,8 +94,12 @@ final class Extension: NSObject, NSFileProviderReplicatedExtension {
             return Progress()
         }
         log.notice("fetch \(path, privacy: .public)")
+        // Apps opening the file watch this progress: it must finish, or they
+        // wait forever (Preview spins although the bytes are there).
+        let progress = Progress(totalUnitCount: 1)
         Serve.call("fetch", path, fd: handle.fileDescriptor, as: Node.self) { r in
             try? handle.close()
+            progress.completedUnitCount = 1
             switch r {
             case .success(let n): completionHandler(url, Item(n), nil)
             case .failure(let e):
@@ -104,7 +108,7 @@ final class Extension: NSObject, NSFileProviderReplicatedExtension {
                 completionHandler(nil, nil, e.nsError(itemIdentifier))
             }
         }
-        return Progress()
+        return progress
     }
 
     // Read-only in phase 1: items do not offer writing, renaming or deleting.

@@ -96,7 +96,10 @@ impl<'a> Restic<'a> {
         let (status, last) = if self.ui.as_ref().is_some_and(Ui::is_live) {
             let out = cmd.stdin(Stdio::null()).output().map_err(spawn_error)?;
             let err = String::from_utf8_lossy(&out.stderr);
-            let last = err.lines().rfind(|l| !l.trim().is_empty()).map(readable_ref);
+            let last = err
+                .lines()
+                .rfind(|l| !l.trim().is_empty())
+                .map(readable_ref);
             (out.status, last)
         } else {
             (cmd.status().map_err(spawn_error)?, None)

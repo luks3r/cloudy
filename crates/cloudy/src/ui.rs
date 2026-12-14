@@ -5,7 +5,7 @@
 //! minute, so logs stay short.
 
 use std::{
-    io::IsTerminal,
+    io::{IsTerminal, Write},
     path::Path,
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
@@ -45,12 +45,12 @@ struct Shared {
 }
 
 impl Ui {
-    /// Live bar when stderr is a terminal, plain lines otherwise.
+    /// Live bar when stderr is a terminal indicatif can draw on (not
+    /// `TERM=dumb`), plain lines otherwise.
     pub fn new() -> Self {
+        let live = std::io::stderr().is_terminal() && !ProgressDrawTarget::stderr().is_hidden();
         // Hidden until the first event, so nothing flashes before a step.
-        let bar = std::io::stderr()
-            .is_terminal()
-            .then(|| ProgressBar::with_draw_target(None, ProgressDrawTarget::hidden()));
+        let bar = live.then(|| ProgressBar::with_draw_target(None, ProgressDrawTarget::hidden()));
         Self {
             bar,
             shared: Arc::default(),
@@ -70,7 +70,7 @@ impl Ui {
     pub fn println(&self, line: &str) {
         match &self.bar {
             Some(bar) => bar.println(line),
-            None => eprintln!("{line}"),
+            None => plain(line),
         }
     }
 
@@ -91,7 +91,7 @@ impl Ui {
                 bar.enable_steady_tick(Duration::from_millis(120));
             }
         } else {
-            eprintln!("{task}");
+            plain(&task);
         }
     }
 
@@ -123,12 +123,12 @@ impl Ui {
             .eta
             .map(|e| format!(", {} left", ago(e)))
             .unwrap_or_default();
-        eprintln!(
+        plain(&format!(
             "  {}% {} of {}{files}{eta}",
             percent(t.done, t.total),
             human_bytes(t.done),
             human_bytes(t.total)
-        );
+        ));
     }
 
     /// Ends the live line; the last step stays as a line.
@@ -156,6 +156,12 @@ impl Progress for Ui {
             } => format!("[{n}/{of}] {verb} {} ({})", name(path), human_bytes(size)),
         });
     }
+}
+
+/// Best effort, like all reporting: an unwritable stderr (`2>/dev/full`)
+/// must not stop the run, and `eprintln!` would panic there.
+fn plain(line: &str) {
+    let _ = writeln!(std::io::stderr(), "{line}");
 }
 
 fn name(path: &Path) -> String {

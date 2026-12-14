@@ -17,7 +17,8 @@ archive: lock ─▶ quota check ─▶ identify (.cloudy/archive-id) ─▶ pla
          = Recorded ─▶ OS trash
          ─▶ mirror journal to .cloudy/manifests/<writer-id>.jsonl (one document per machine)
 files:   Finder ─▶ Cloudy.app extension (sandboxed) ─XPC dev.cloudy.serve─▶ launchd starts
-         cloudy serve on demand (exits idle) ─▶ manifest tree (cached 60 s) | rclone lsf
+         cloudy serve on demand (exits idle) ─▶ manifest tree (cached 60 s; working set = all
+         manifest items, the only container a replicated extension re-syncs) | rclone lsf
          inside archived folders | rclone cat into the extension's fd, hash-checked (ADR-0020)
 mount:   cloudy mount ─▶ exec rclone nfsmount (macOS) | mount (Linux) of the whole :crypt
          namespace at archive.mount.point; launchd KeepAlive / systemd Restart
@@ -44,7 +45,7 @@ state: ~/.local/state/cloudy/{state.json, lock, writer-id, canary, archive-<id>.
 | `state` | run history, backup marks (last success/prune/check, canary), quota: 24 h block after a provider refusal, else upload ledger |
 | `ports` | `ArchiveStore`, `LocalFiles`, `StateStore`, `Snapshots`, `Clock`, `Progress` (steps, items; ADR-0017); proof tokens `Verified`, `Recorded` |
 | `archive` | use cases: `plan`, `open`, `run`, `get`, `verify_item` |
-| `browse` | archive as a read-only tree for Finder: `children`, `item`, `fetch`, sync `anchor` |
+| `browse` | archive as a read-only tree for Finder: `children`, `all` (working set), `item`, `fetch`, sync `anchor` |
 | `backup` | use case: `run` (probe, snapshot, upkeep), `alert`, `health` |
 
 | Adapter (`crates/cloudy`) | Implements |

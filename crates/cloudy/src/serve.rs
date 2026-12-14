@@ -2,11 +2,11 @@
 //! ADR-0020). launchd starts it on the first lookup of the Mach service;
 //! it exits after `IDLE` without requests.
 //!
-//! Request fields: `op` = `list` | `item` | `fetch` | `anchor`; `id` = an
+//! Request fields: `op` = `list` | `all` | `item` | `fetch` | `anchor`; `id` = an
 //! archive path, `""` for the root; `fd` (fetch only) = a file the
 //! extension opened for writing. Reply: `json` on success, else `error`
-//! and `kind` (`not_found` | `failed`). Results are `browse::Node`s; `list`
-//! answers `{"anchor", "items"}`, `anchor` answers `{"anchor"}`.
+//! and `kind` (`not_found` | `failed`). Results are `browse::Node`s; `list` and
+//! `all` (the working set) answer `{"anchor", "items"}`, `anchor` answers `{"anchor"}`.
 
 use std::{
     fs::File,
@@ -65,6 +65,7 @@ impl<S: ArchiveStore, St: StateStore> Server<S, St> {
                 "anchor": browse::anchor(&m),
                 "items": browse::children(&self.store, &m, id)?,
             }),
+            "all" => json!({ "anchor": browse::anchor(&m), "items": browse::all(&m) }),
             "item" => json!(browse::item(&self.store, &m, id)?),
             "fetch" => {
                 let mut out = out.ok_or_else(|| failed("fetch needs an fd"))?;

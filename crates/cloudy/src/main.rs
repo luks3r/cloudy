@@ -288,17 +288,16 @@ fn real_main() -> Result<ExitCode> {
             let _awake = KeepAwake::start();
             let ui = Ui::new();
             let store = RcloneStore::open(a)?.reporting(ui.clone());
+            let progress = &ui;
             // macOS: Finder learns of each upload as it starts (ADR-0021).
             #[cfg(target_os = "macos")]
-            let progress = finder::Signaling(&ui);
-            #[cfg(not(target_os = "macos"))]
-            let progress = &ui;
+            let progress = &finder::Signaling(progress);
             let ports = Ports {
                 store: &store,
                 files: &LocalFs,
                 state: &state,
                 clock: &clock,
-                progress: &progress,
+                progress,
             };
             let report = archive::run(a, &host, &ports, &only);
             ui.finish();
